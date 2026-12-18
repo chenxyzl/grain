@@ -1,6 +1,7 @@
 package grain
 
 import (
+	"context"
 	"errors"
 	"strconv"
 	"strings"
@@ -8,14 +9,14 @@ import (
 	"time"
 	"unsafe"
 
-	"github.com/chenxyzl/grain/message"
+	"github.com/chenxyzl/grain/internal/message"
 )
 
 func BenchmarkCalcPos(b *testing.B) {
-	x := &system{addrHash: newAddrHash()}
-	var clusterNodes []tNodeState
+	x := &System{addrHash: newAddrHash()}
+	var clusterNodes []nodeState
 	for i := 0; i < 20; i++ {
-		clusterNodes = append(clusterNodes, tNodeState{
+		clusterNodes = append(clusterNodes, nodeState{
 			NodeId:  uint64(i + 1),
 			Address: "aaaaa" + strconv.Itoa(i+1),
 			Version: "aaaaa" + strconv.Itoa(i+1),
@@ -26,12 +27,12 @@ func BenchmarkCalcPos(b *testing.B) {
 	b.ResetTimer()
 	var v string
 	for n := 0; n < b.N; n++ {
-		tmp := x.getAddrHash().CalcAddrByKind8Name(clusterNodes, "player3", "testname")
+		tmp := x.addrHash.resolveAddress(clusterNodes, "player3", "testname")
 		if v == "" {
 			v = tmp
 		}
 		if v != tmp {
-			b.Error("CalcAddrByKind8Name failed", v)
+			b.Error("resolveAddress failed", v)
 		}
 	}
 }
@@ -41,7 +42,7 @@ func BenchmarkCalcPos(b *testing.B) {
 // sharing. Asserts the property, not byte offsets, so harmless reordering stays legal.
 func TestSystemHotFieldsAreOnSeparateCacheLines(t *testing.T) {
 	const cacheLine = 64
-	var s system
+	var s System
 
 	line := func(off uintptr) uintptr { return off / cacheLine }
 
@@ -76,9 +77,9 @@ func TestAskToUnhostedClusterKindFailsFast(t *testing.T) {
 	// the fakeProvider hosts only kind "player"
 	target := newClusterActorRef("nobody_hosts_this", "1", sys)
 
-	done := make(chan *message.ErrCode, 1)
+	done := make(chan error, 1)
 	go func() {
-		_, err := NoReentryAsk[*message.Unsubscribe](target, &message.Subscribe{EventName: "x"})
+		_, err := Ask[*message.Unsubscribe](context.Background(), target, &message.Subscribe{EventName: "x"})
 		done <- err
 	}()
 
@@ -88,12 +89,12 @@ func TestAskToUnhostedClusterKindFailsFast(t *testing.T) {
 			t.Fatal("an Ask to a kind that no node hosts must fail")
 		}
 		// same code as a missing actor, so a caller needs only the one check...
-		if !errors.Is(err, message.CodeActorNotFound) {
-			t.Errorf("want CodeActorNotFound, got code %d: %q", err.Code, err.Des)
+		if !errors.Is(err, ErrActorNotFound) {
+			t.Errorf("want CodeActorNotFound, got %v", err)
 		}
-		// ...but a description naming the kind, since the fix is a missing WithConfigKind
-		if !strings.Contains(err.Des, "kind") {
-			t.Errorf("the description should say the KIND is unhosted, got %q", err.Des)
+		// ...but a description naming the kind, since the fix is a missing WithKind
+		if !strings.Contains(err.Error(), "kind") {
+			t.Errorf("the description should say the KIND is unhosted, got %q", err.Error())
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("Ask to an unhosted cluster kind neither replied nor failed — it is waiting " +
@@ -105,8 +106,8 @@ func TestAskToUnhostedClusterKindFailsFast(t *testing.T) {
 func TestAskToHostedClusterKindStillRoutes(t *testing.T) {
 	sys := newTestSystem(t)
 	ref := newClusterActorRef("player", "42", sys)
-	if got := sys.routing.resolve(sys, ref).address; got != sys.getAddr() {
+	if got := sys.routing.resolve(sys, ref).address; got != sys.addr {
 		t.Fatalf("a hosted kind must still resolve to the owning node, got %q want %q",
-			got, sys.getAddr())
+			got, sys.addr)
 	}
 }

@@ -1,108 +1,43 @@
 package grain
 
 import (
+	"context"
 	"errors"
-	"log/slog"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/chenxyzl/grain/internal/message"
+	"github.com/chenxyzl/grain/internal/ringbuffer"
 	"google.golang.org/protobuf/proto"
-
-	"github.com/chenxyzl/grain/al/ringbuffer"
-	"github.com/chenxyzl/grain/al/safemap"
-	"github.com/chenxyzl/grain/message"
-	"github.com/chenxyzl/grain/uuid"
 )
 
-// fakeSys is a minimal ISystem for a processorMailBox without etcd; unimplemented methods panic.
-type fakeSys struct {
-	processorCreation processorCreator
-	ISystem
-	reg     *registry
-	cfg     *config
-	snId    atomic.Uint64
-	logger  *slog.Logger
-	pending safemap.ConcurrentMap[uint64, chan proto.Message]
-}
-
-func newFakeSys() *fakeSys {
-	_ = uuid.Init(1) // reply-processor ids use the global uuid generator
-	return &fakeSys{
-		reg:     newRegistry(),
-		cfg:     &config{askTimeout: 5 * time.Second}, // empty Kinds => register/unregister no-op
-		logger:  slog.Default(),
-		pending: safemap.NewIntC[uint64, chan proto.Message](),
-	}
-}
-
-func (f *fakeSys) getRegistry() iRegistry { return f.reg }
-func (f *fakeSys) getConfig() *config     { return f.cfg }
-func (f *fakeSys) Logger() *slog.Logger   { return f.logger }
-func (f *fakeSys) getProvider() iProvider { return nil }
-func (f *fakeSys) nextSnId() uint64       { return f.snId.Add(1) }
-func (f *fakeSys) getSender() iSender     { return f }
-func (f *fakeSys) getAddr() string        { return "test" }
-
-func (f *fakeSys) registerAsk(snId uint64) chan proto.Message {
-	ch := make(chan proto.Message, 1)
-	f.pending.Set(snId, ch)
-	return ch
-}
-func (f *fakeSys) cancelAsk(snId uint64) { f.pending.Remove(snId) }
-
-// emitDeadLetter mirrors system.emitDeadLetter: hand to the configured handler, else log.
-func (f *fakeSys) emitDeadLetter(dl DeadLetter) {
-	if h := f.cfg.deadLetterHandler; h != nil {
-		defer func() {
-			if err := recover(); err != nil {
-				f.logger.Error("dead letter handler panic", "err", err)
-			}
-		}()
-		h(dl)
-		return
-	}
-	f.logger.Warn("dead letter", "owner", dl.Owner, "target", dl.Target, "reason", dl.Reason)
-}
-func (f *fakeSys) deliverReply(snId uint64, msg proto.Message) {
-	if ch, ok := f.pending.Pop(snId); ok {
-		ch <- msg
-	}
-}
-
-// tell/tellWithSender: local-only router so real Ask and ctx.Reply work in-process.
-func (f *fakeSys) tell(target ActorRef, msg proto.Message) {
-	f.tellWithSender(target, msg, nil, f.nextSnId())
-}
-func (f *fakeSys) tellWithSender(target ActorRef, msg proto.Message, sender ActorRef, msgSnId uint64) {
-	// mirror system.sendToLocal: reply targets go to the pending table by snId.
-	if target.isAsk() {
-		f.deliverReply(target.askSnId(), msg)
-		return
-	}
-	if proc := f.reg.lookup(target.GetId()); proc != nil {
-		proc.send(newContext(proc.self(), sender, msg, msgSnId, f))
-	}
+func newFakeSys() *System {
+	s := newSystem(newConfig("test", "1", nil, WithAskTimeout(5*time.Second)))
+	s.lifecycle.setPhase(systemRunning)
+	s.addr = "test"
+	s.clusterProvider = nil
+	return s
 }
 
 // newTestProcessor mirrors buildProcessor without the registry publish dance. The
 // mailbox can grow, like production, so a self-Ask never overflows for want of a single slot.
-func newTestProcessor(sys *fakeSys, r IActor, mailbox int) *processorMailBox {
+func newTestProcessor(sys *System, r Actor, mailbox int) *processorMailBox {
 	self := newDirectActorRef("local", "t", "test", sys)
 	p := &processorMailBox{
 		system:   sys,
 		mailbox:  ringbuffer.New[Context](int64(mailbox), int64(mailbox)*1024),
 		receiver: r,
 	}
-	p.tOpts = newOpts(func() IActor { return r })
-	p._self = self
+	p.actorOptions = newOpts(func() Actor { return r })
+	p.selfRef = self
 
 	p.receiver._init(self)
 	p.initializeScheduling()
 
 	// Lifecycle startup is scheduled before business messages.
 
-	sys.reg.processes.Set(self.GetId(), p)
+	sys.registry.processes.Set(self.ID(), p)
 	return p
 }
 
@@ -409,19 +344,19 @@ func TestSelfAskDoesNotDeadlock(t *testing.T) {
 // TestAskTimeoutAndLateReply: Ask times out to an ErrCode; a late reply is dropped, not a panic.
 func TestAskTimeoutAndLateReply(t *testing.T) {
 	sys := newFakeSys()
-	sys.cfg = &config{askTimeout: 100 * time.Millisecond}
+	sys.config = &config{askTimeout: 100 * time.Millisecond}
 
 	snId := sys.nextSnId()
 	ch := sys.registerAsk(snId)
 	// no reply sent -> should time out
-	_, err := awaitReply[*message.Unsubscribe](ch, sys.cfg.askTimeout)
+	_, err := awaitReply[*message.Unsubscribe](context.Background(), ch, sys.config.askTimeout)
 	if err == nil {
 		t.Fatal("expected timeout ErrCode, got nil")
 	}
-	sys.cancelAsk(snId) // caller cleans up (as Ask's defer does)
+	sys.pending.cancelAsk(snId) // caller cleans up (as Ask's defer does)
 
 	// late reply for a cancelled snId: Pop misses -> dropped, must not panic or block
-	sys.deliverReply(snId, &message.Unsubscribe{EventName: "late"})
+	sys.pending.deliverReply(snId, &message.Unsubscribe{EventName: "late"})
 }
 
 // TestWakePendingAsks: shutdown poisons a waiting Ask so it returns without waiting askTimeout.
@@ -430,15 +365,15 @@ func TestWakePendingAsks(t *testing.T) {
 	snId := sys.nextSnId()
 	ch := sys.registerAsk(snId)
 
-	got := make(chan *message.ErrCode, 1)
+	got := make(chan error, 1)
 	go func() {
-		_, err := awaitReply[*message.Unsubscribe](ch, 10*time.Second)
+		_, err := awaitReply[*message.Unsubscribe](context.Background(), ch, 10*time.Second)
 		got <- err
 	}()
 	time.Sleep(20 * time.Millisecond) // ensure the goroutine is blocked in select
 
 	// simulate shutdown wakeup
-	sys.pending.IterCb(func(_ uint64, c chan proto.Message) {
+	sys.pending.replies.IterCb(func(_ uint64, c chan proto.Message) {
 		select {
 		case c <- msgPoison:
 		default:
@@ -463,23 +398,23 @@ func TestAskReplyDelivered(t *testing.T) {
 
 	go func() {
 		time.Sleep(10 * time.Millisecond)
-		sys.deliverReply(snId, &message.Unsubscribe{EventName: "ok"})
+		sys.pending.deliverReply(snId, &message.Unsubscribe{EventName: "ok"})
 	}()
 
-	v, err := awaitReply[*message.Unsubscribe](ch, 2*time.Second)
+	v, err := awaitReply[*message.Unsubscribe](context.Background(), ch, 2*time.Second)
 	if err != nil {
 		t.Fatalf("unexpected err: %v", err)
 	}
 	if v == nil || v.EventName != "ok" {
 		t.Fatalf("wrong reply: %+v", v)
 	}
-	sys.cancelAsk(snId)
+	sys.pending.cancelAsk(snId)
 }
 
 // startedAskActor self-asks from Started() instead of from a normal handler.
 type startedAskActor struct {
 	BaseActor
-	out    chan *message.ErrCode
+	out    chan error
 	served atomic.Bool // set if the request ever reached the target
 }
 
@@ -501,8 +436,8 @@ func (a *startedAskActor) Receive(ctx Context) {
 func TestAskFromStartedIsRejected(t *testing.T) {
 	sys := newFakeSys()
 	// generous: a correct rejection never waits, so ~askTimeout here means the Ask went out
-	sys.cfg.askTimeout = 30 * time.Second
-	act := &startedAskActor{out: make(chan *message.ErrCode, 1)}
+	sys.config.askTimeout = 30 * time.Second
+	act := &startedAskActor{out: make(chan error, 1)}
 	p := newTestProcessor(sys, act, 8)
 	p.init()
 
@@ -511,9 +446,9 @@ func TestAskFromStartedIsRejected(t *testing.T) {
 		if err == nil {
 			t.Fatal("an Ask from Started() must be rejected, but it succeeded")
 		}
-		if !errors.Is(err, message.CodeAskNotRunning) {
-			t.Errorf("want CodeAskNotRunning (%d), got code %d: %q",
-				message.CodeAskNotRunning, err.Code, err.Des)
+		if !errors.Is(err, ErrAskNotRunning) {
+			t.Errorf("want CodeAskNotRunning (%v), got %v",
+				ErrAskNotRunning, err)
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("Ask from Started() neither returned nor was rejected — it blocked, " +
@@ -530,8 +465,8 @@ func TestAskFromStartedIsRejected(t *testing.T) {
 // preStopAskActor attempts a real reentrant Ask from PreStop() and counts PreStop runs.
 type preStopAskActor struct {
 	BaseActor
-	sys      *fakeSys
-	out      chan *message.ErrCode
+	sys      *System
+	out      chan error
 	preStops atomic.Int32
 }
 
@@ -552,8 +487,8 @@ func (a *preStopAskActor) PreStop() {
 // runs exactly once — a yielding call there lets a successor re-enter stop() while it runs.
 func TestAskFromPreStopIsRejected(t *testing.T) {
 	sys := newFakeSys()
-	sys.cfg.askTimeout = 200 * time.Millisecond // short, so a regression shows as a delay not a hang
-	act := &preStopAskActor{sys: sys, out: make(chan *message.ErrCode, 1)}
+	sys.config.askTimeout = 200 * time.Millisecond // short, so a regression shows as a delay not a hang
+	act := &preStopAskActor{sys: sys, out: make(chan error, 1)}
 	p := newTestProcessor(sys, act, 8)
 	p.init()
 	time.Sleep(50 * time.Millisecond) // let Started() complete
@@ -564,9 +499,9 @@ func TestAskFromPreStopIsRejected(t *testing.T) {
 		if err == nil {
 			t.Fatal("an Ask from PreStop() must be rejected, but it succeeded")
 		}
-		if !errors.Is(err, message.CodeAskNotRunning) {
-			t.Errorf("want CodeAskNotRunning (%d), got code %d: %q",
-				message.CodeAskNotRunning, err.Code, err.Des)
+		if !errors.Is(err, ErrAskNotRunning) {
+			t.Errorf("want CodeAskNotRunning (%v), got %v",
+				ErrAskNotRunning, err)
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("PreStop() never ran")
@@ -613,7 +548,3 @@ func TestPreStopRunsOnceWhileBlocked(t *testing.T) {
 		t.Fatal("PreStop repeated after completion")
 	}
 }
-
-func (f *fakeSys) getProcessorCreator() *processorCreator { return &f.processorCreation }
-
-func (f *fakeSys) isDraining() bool { return false }

@@ -4,9 +4,10 @@ import (
 	"context"
 	"errors"
 	"io"
+	"time"
 
-	"github.com/chenxyzl/grain/message"
-	remote2 "github.com/chenxyzl/grain/remote"
+	"github.com/chenxyzl/grain/internal/message"
+	remote2 "github.com/chenxyzl/grain/internal/remote"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -15,22 +16,24 @@ import (
 
 //send msg to remote rpcServer over one grpc stream
 
-var _ IActor = (*streamWriteActor)(nil)
+var _ Actor = (*streamWriteActor)(nil)
 
 type streamWriteActor struct {
+	workerDone chan struct{}
 	BaseActor
-	router      ActorRef
 	address     string
 	dialOptions []grpc.DialOption
 	callOptions []grpc.CallOption
 	//
+	ctx    context.Context
+	cancel context.CancelFunc
 	conn   *grpc.ClientConn
 	remote remote2.Remoting_ListenClient
 }
 
-func newStreamWriterActor(router ActorRef, address string, dialOptions []grpc.DialOption, callOptions []grpc.CallOption) IActor {
-	return &streamWriteActor{
-		router:      router,
+func newStreamWriterActor(address string, dialOptions []grpc.DialOption, callOptions []grpc.CallOption) *streamWriteActor {
+	ctx, cancel := context.WithCancel(context.Background())
+	return &streamWriteActor{ctx: ctx, cancel: cancel,
 		address:     address,
 		dialOptions: dialOptions,
 		callOptions: callOptions,
@@ -42,26 +45,31 @@ func (x *streamWriteActor) Started() {
 	if err != nil {
 		// stop self instead of panicking; a later send re-spawns this actor
 		x.Logger().Error("connect to grpc server err, stop self", "addr", x.address, "err", err)
-		x.GetSystem().Poison(x.Self())
+		x.System().Poison(x.Self())
 		return
 	}
-	stream, err := remote2.NewRemotingClient(conn).Listen(context.Background(), x.callOptions...)
+	stream, err := remote2.NewRemotingClient(conn).Listen(x.ctx, x.callOptions...)
 	if err != nil {
 		_ = conn.Close()
 		x.Logger().Error("listen to grpc server err, stop self", "addr", x.address, "err", err)
-		x.GetSystem().Poison(x.Self())
+		x.System().Poison(x.Self())
 		return
 	}
 	x.conn = conn
 	x.remote = stream
 	// One Recv, then stop: the stream is write-only, so any return from Recv is terminal —
 	// either the stream died or the peer sent something it never should have.
-	owner := x.GetSystem().getRegistry().lookup(x.Self().GetId())
-	go x.watchStream(stream, owner)
+	owner := x.executionGate.owner
+	x.workerDone = make(chan struct{})
+	go func() {
+		defer close(x.workerDone)
+		x.watchStream(stream, owner)
+	}()
 }
 
-func (x *streamWriteActor) watchStream(stream remote2.Remoting_ListenClient, owner iProcess) {
+func (x *streamWriteActor) watchStream(stream remote2.Remoting_ListenClient, owner process) {
 	unknownMsg, err := stream.Recv()
+	x.interrupt()
 	switch {
 	// err == nil MUST be tested first: status.Code(nil) is codes.OK, so a lower arm would
 	// swallow it and log a protocol violation as a routine close.
@@ -80,11 +88,34 @@ func (x *streamWriteActor) watchStream(stream remote2.Remoting_ListenClient, own
 	owner.poison()
 }
 
+// Called concurrently with Send. ctx and cancel are fixed before publication.
+func (x *streamWriteActor) drainUntil(timeout time.Duration) {
+	if x.ctx == nil || x.ctx.Err() != nil {
+		return
+	}
+	timer := time.AfterFunc(timeout, x.interrupt)
+	context.AfterFunc(x.ctx, func() { timer.Stop() })
+}
+
+func (x *streamWriteActor) interrupt() {
+	if x.cancel != nil {
+		x.cancel()
+	}
+}
 func (x *streamWriteActor) PreStop() {
+	defer func() {
+		if x.workerDone != nil {
+			<-x.workerDone
+		}
+	}()
+	defer x.interrupt()
 	if x.remote != nil {
 		err := x.remote.CloseSend()
 		if err != nil {
 			x.Logger().Error("streamWriteActor close grpc send stream err", "error", err)
+		} else if x.ctx != nil {
+			// Wait for peer EOF or the drain timeout before closing the connection.
+			<-x.ctx.Done()
 		}
 		x.remote = nil
 	}
@@ -95,7 +126,7 @@ func (x *streamWriteActor) PreStop() {
 		}
 		x.conn = nil
 	}
-	x.Logger().Info("streamWriteActor Stoped ...")
+	x.Logger().Info("streamWriteActor Stopped ...")
 }
 
 func (x *streamWriteActor) Receive(ctx Context) {
@@ -118,13 +149,13 @@ func (x *streamWriteActor) Receive(ctx Context) {
 	}
 	var sender string
 	if ctx.Sender() != nil {
-		sender = ctx.Sender().GetId()
+		sender = ctx.Sender().ID()
 	}
 	envelope := &remote2.Envelope{
 		Header:  nil,
-		Sender:  sender, //ctx.GetSender().GetId()//panic if sender is nil
-		Target:  ctx.Target().GetId(),
-		MsgSnId: ctx.GetMsgSnId(),
+		Sender:  sender, //ctx.GetSender().ID()//panic if sender is nil
+		Target:  ctx.Target().ID(),
+		MsgSnId: ctx.MessageID(),
 		MsgName: msgName,
 		Content: content,
 	}
@@ -137,12 +168,12 @@ func (x *streamWriteActor) deadLetter(ctx Context, reason string) {
 	if s := ctx.Sender(); s != nil && s.isAsk() {
 		s.Tell(message.WithErr("send to remote failed: " + reason))
 	}
-	x.GetSystem().emitDeadLetter(DeadLetter{
+	x.System().emitDeadLetter(DeadLetter{
 		Target:  ctx.Target(),
 		Owner:   x.Self(),
 		Sender:  ctx.Sender(),
 		Message: ctx.Message(),
-		MsgSnId: ctx.GetMsgSnId(),
+		MsgSnId: ctx.MessageID(),
 		Reason:  reason,
 	})
 }
@@ -156,6 +187,6 @@ func (x *streamWriteActor) sendToRemote(ctx Context, msg *remote2.Envelope) {
 		if x.conn != nil {
 			_ = x.conn.Close()
 		}
-		x.GetSystem().Poison(x.Self())
+		x.System().Poison(x.Self())
 	}
 }

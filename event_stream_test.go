@@ -1,12 +1,13 @@
 package grain
 
 import (
+	"context"
 	"strconv"
 	"sync"
 	"testing"
 	"time"
 
-	"github.com/chenxyzl/grain/message"
+	"github.com/chenxyzl/grain/internal/message"
 	"go.etcd.io/etcd/api/v3/mvccpb"
 	"google.golang.org/protobuf/proto"
 )
@@ -40,7 +41,7 @@ func TestEtcdKeyLayoutIsStable(t *testing.T) {
 func TestMemberPathRoundTripsThroughParse(t *testing.T) {
 	x := &providerEtcd{config: newConfig("mygame", "0.0.1", nil)}
 	x.logger = discardLogger()
-	x.nodeMap = make(map[string]tNodeState)
+	x.nodeMap = make(map[string]nodeState)
 	for _, id := range []uint64{1, 9, 10, 512, 1023} {
 		key := x.config.getMemberPath(id)
 		x.applyMemberLocked(mvccpb.PUT, key, []byte(`{"NodeId":`+strconv.FormatUint(id, 10)+`,"Address":"10.0.0.1:1"}`))
@@ -56,7 +57,7 @@ func TestMemberPathRoundTripsThroughParse(t *testing.T) {
 
 // eventStreamProvider stubs just the subscription-registry calls eventStream makes.
 type eventStreamProvider struct {
-	iProvider
+	clusterProvider
 	mu   sync.Mutex
 	keys map[string]string
 }
@@ -76,8 +77,8 @@ func (p *eventStreamProvider) unregisterEventStream(path string) error {
 	delete(p.keys, path)
 	return nil
 }
-func (p *eventStreamProvider) watchEventStream(string, func(watchOp, string, []byte)) error {
-	return nil // no peers in this test
+func (p *eventStreamProvider) watchEventStream(context.Context, string, func(watchOp, string, []byte)) (context.CancelFunc, error) {
+	return nil, nil // no peers in this test
 }
 func (p *eventStreamProvider) has(path string) bool {
 	p.mu.Lock()
@@ -94,9 +95,9 @@ func TestEventStreamPublishReachesSubscribers(t *testing.T) {
 	prov := &eventStreamProvider{}
 	sys.clusterProvider = prov
 
-	es := newEventStream(1, prov, sys.config.getEventStreamWatchPath()).(*eventStream)
-	esRef, err := sys.SpawnNamed(func() IActor { return es }, eventStreamWatchName,
-		WithOptsKindName(defaultSystemKind))
+	es := newEventStream(1, prov, sys.config.getEventStreamWatchPath())
+	esRef, err := sys.SpawnNamed(func() Actor { return es }, eventStreamWatchName,
+		withBuiltinKind(defaultSystemKind))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -104,7 +105,7 @@ func TestEventStreamPublishReachesSubscribers(t *testing.T) {
 
 	got := make(chan string, 8)
 	sub := &subscriberActor{seen: got}
-	subRef, err := sys.SpawnNamed(func() IActor { return sub }, "subscriber-1")
+	subRef, err := sys.SpawnNamed(func() Actor { return sub }, "subscriber-1")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -121,8 +122,8 @@ func TestEventStreamPublishReachesSubscribers(t *testing.T) {
 	sys.PublishLocal(event)
 	select {
 	case id := <-got:
-		if id != subRef.GetId() {
-			t.Errorf("delivered to %q, want %q", id, subRef.GetId())
+		if id != subRef.ID() {
+			t.Errorf("delivered to %q, want %q", id, subRef.ID())
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("published event never reached the subscriber")
@@ -150,6 +151,6 @@ func (a *subscriberActor) Started() {}
 func (a *subscriberActor) PreStop() {}
 func (a *subscriberActor) Receive(ctx Context) {
 	if _, ok := ctx.Message().(*message.ErrCode); ok {
-		a.seen <- a.Self().GetId()
+		a.seen <- a.Self().ID()
 	}
 }

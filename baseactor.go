@@ -1,22 +1,22 @@
 package grain
 
 import (
+	"context"
 	"log/slog"
 	"sync/atomic"
 	"time"
 
-	"github.com/chenxyzl/grain/message"
 	"google.golang.org/protobuf/proto"
 )
 
-//var _ IActor = (*BaseActor)(nil)
+//var _ Actor = (*BaseActor)(nil)
 
-// BaseActor is embedded by every user actor for Self/GetSystem/Logger/Ask and the self-scheduling
+// BaseActor is embedded by every user actor for Self/System/Logger/Ask and the self-scheduling
 // helpers. Its reference is a named field, not an embedded ActorRef: use x.Self().Tell(m) etc.
 type BaseActor struct {
 	self ActorRef
 	// cached from self at _init: every helper needs it, and it saves an interface hop
-	system ISystem
+	system *System
 	// Built on FIRST USE: slog.With is ~680ns/360B, and the 360B would stay live per actor for
 	// life, while most actors never log. atomic.Pointer, not a plain field, because handlers do
 	// spawn goroutines that log and an unsynchronized lazy write there is a genuine race; two
@@ -31,7 +31,7 @@ type BaseActor struct {
 
 func (x *BaseActor) _init(self ActorRef) {
 	x.self = self
-	x.system = self.GetSystem()
+	x.system = self.ownerSystem()
 	// logger is deliberately NOT built here — see the field comment.
 }
 
@@ -41,20 +41,20 @@ func (x *BaseActor) _bindExecutionGate(gate *executionGate) { x.executionGate = 
 // message that names the mistake.
 func (x *BaseActor) mustInited() {
 	if x.self == nil {
-		panic("grain: BaseActor used before the actor was spawned. Self/GetSystem/Logger/Ask " +
+		panic("grain: BaseActor used before the actor was spawned. Self/System/Logger/Ask " +
 			"are only valid from Started, Receive and PreStop — not from a constructor, a field " +
 			"initializer, or the Producer func")
 	}
 }
 
-// Self returns this actor's own reference: Self().Tell(m), Self().GetId(), Self().GetKind().
+// Self returns this actor's own reference: Self().Tell(m), Self().ID(), Self().Kind().
 func (x *BaseActor) Self() ActorRef {
 	x.mustInited()
 	return x.self
 }
 
-// GetSystem returns the actor system this actor belongs to.
-func (x *BaseActor) GetSystem() ISystem {
+// System returns the actor system this actor belongs to.
+func (x *BaseActor) System() *System {
 	x.mustInited()
 	return x.system
 }
@@ -79,38 +79,54 @@ func (x *BaseActor) Logger() *slog.Logger {
 // still get processed, then waits for permission to resume; the actor stays serialized.
 //
 // Only valid on the owning normal handler goroutine. A child goroutine or another
-// actor's handler receives message.CodeAskInvalidContext without sending anything.
+// actor's handler receives ErrAskInvalidContext without sending anything.
 // Refused from Started() (reentrancy is off there, so the actor
 // cannot answer incoming requests and the Ask may never be satisfiable) and from PreStop()
-// (cleanup must finish before stopping): nothing is sent, message.CodeAskNotRunning returns at once.
+// (cleanup must finish before stopping): nothing is sent, ErrAskNotRunning returns at once.
 // To Ask at startup, Tell self from Started() and Ask while handling that message.
 //
-// Failures are RETURNED as an *message.ErrCode, never panicked (wrong phase, nil target, timeout,
+// Failures are RETURNED as errors, never panicked (wrong phase, nil target, timeout,
 // actor not found, remote error, reply type mismatch, shutdown while waiting). Match a cause with
-// errors.Is(err, message.CodeActorNotFound) or switch on message.CodeOf(err).
-func (x *BaseActor) Ask[T proto.Message](target ActorRef, msg proto.Message) (T, *message.ErrCode) {
+// errors.Is(err, ErrActorNotFound).
+func (x *BaseActor) Ask[T proto.Message](target ActorRef, msg proto.Message) (T, error) {
 	self := x.Self()
 	// The gate is bound to this actor before publication; no registry or scheduler lookup is needed.
 	call := x.executionGate.currentExecution()
 	if call == nil {
 		var zero T
-		return zero, errAskInvalidContext
+		return zero, ErrAskInvalidContext
 	}
 	if call.callKind != callReceive {
 		var zero T
-		return zero, errAskNotRunning
+		return zero, ErrAskNotRunning
 	}
-	return askImpl[T](self, target, msg, call)
+	return askImpl[T](context.Background(), self, target, msg, call)
 }
 
-// ScheduleSelfOnce Tells this actor msg after delay. ⚠️ msg is delivered as-is, so do not mutate it
-// in the meantime — see IScheduler.
-func (x *BaseActor) ScheduleSelfOnce(delay time.Duration, msg proto.Message) CancelScheduleFunc {
-	return x.GetSystem().GetScheduler().ScheduleOnce(x.Self(), delay, msg)
+// ScheduleOnce delivers the same message to this activation after delay.
+// Scheduling fails after this activation closes its timer group.
+func (x *BaseActor) ScheduleOnce(delay time.Duration, msg proto.Message) (context.CancelFunc, error) {
+	x.mustInited()
+	owner := x.executionGate.owner
+	return owner.timers.schedule(delay, 0, owner.tick(msg))
 }
 
-// ScheduleSelfRepeated Tells this actor msg after delay, then every interval until the returned
-// func is called. ⚠️ Every tick delivers the SAME instance — see IScheduler.
-func (x *BaseActor) ScheduleSelfRepeated(delay time.Duration, interval time.Duration, msg proto.Message) CancelScheduleFunc {
-	return x.GetSystem().GetScheduler().ScheduleRepeated(x.Self(), delay, interval, msg)
+// ScheduleRepeated sends msg to this activation until cancellation or stop.
+// The interval must be positive. Every tick shares the same message instance.
+func (x *BaseActor) ScheduleRepeated(delay time.Duration, interval time.Duration, msg proto.Message) (context.CancelFunc, error) {
+	x.mustInited()
+	owner := x.executionGate.owner
+	if interval <= 0 {
+		return nil, ErrInvalidInterval
+	}
+	return owner.timers.schedule(delay, interval, owner.tick(msg))
+}
+
+// Capture the activation, so a late callback cannot reach a replacement.
+func (p *processorMailBox) tick(msg proto.Message) func() {
+	return func() {
+		if !p.lifecycle.stopRequested.Load() {
+			p.send(newContext(p.self(), nil, msg, p.system.nextSnId(), p.system))
+		}
+	}
 }

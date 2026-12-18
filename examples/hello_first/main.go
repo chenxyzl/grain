@@ -1,6 +1,11 @@
 package main
 
 import (
+	"context"
+	"os"
+	"os/signal"
+	"syscall"
+
 	"examples/share_actor"
 	"examples/testpb"
 
@@ -8,17 +13,33 @@ import (
 )
 
 func main() {
-	//warning: etcd url
-	system := grain.NewSystem("hello_first", "0.0.1", []string{"127.0.0.1:2379"})
-	system.Start()
-	//create actor and return actorRef
-	actorRef := system.Spawn(func() grain.IActor { return &share_actor.HelloActor{} })
+
+	system, err := grain.NewSystem("hello_first", grain.WithVersion("0.0.1"), grain.WithEtcdEndpoints("127.0.0.1:2379"))
+	if err != nil {
+		panic(err)
+	}
+	if err = system.Start(context.Background()); err != nil {
+		panic(err)
+	}
+
+	actorRef, err := system.Spawn(func() grain.Actor { return &share_actor.HelloActor{} })
+	if err != nil {
+		panic(err)
+	}
 	actorRef.Tell(&testpb.Hello{Name: "hello tell"})
-	reply, err := grain.NoReentryAsk[*testpb.HelloReply](actorRef, &testpb.HelloAsk{Name: "hello ask"})
+	reply, err := grain.Ask[*testpb.HelloReply](context.Background(), actorRef, &testpb.HelloAsk{Name: "hello ask"})
 	if err != nil {
 		panic(err)
 	}
 	system.Logger().Info("reply:", "message", reply)
-	//waiting ctrl+c
-	system.WaitStopSignal(nil, nil)
+
+	signals, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer cancel()
+	select {
+	case <-signals.Done():
+	case <-system.Done():
+	}
+	if err := system.Shutdown(context.Background()); err != nil {
+		panic(err)
+	}
 }

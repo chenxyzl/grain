@@ -1,21 +1,22 @@
 package grain
 
 // Producer builds a new actor instance; the framework calls it once per activation.
-type Producer func() IActor
-type tKind struct {
+type Producer func() Actor
+type kindConfig struct {
 	producer Producer
-	opts     []KindOptFunc
+	opts     []ActorOption
 }
 
-// IActor actor interface
-type IActor interface {
+// Actor actor interface
+type Actor interface {
 	//inner api, for inherit auth
 	_init(self ActorRef)               //for bind self
 	_bindExecutionGate(*executionGate) // binds actor-local execution authority before publication
 
-	//Started after self Instance
+	// Started runs once before Receive. Roll back partial acquisitions here
+	// if initialization panics or exits without returning.
 	Started()
-	//PreStop when receive poison, before stop self
+	// PreStop runs only if Started returned normally, after active handlers finish.
 	PreStop()
 	//Receive one message; the only place user logic runs
 	Receive(ctx Context)

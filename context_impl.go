@@ -4,6 +4,10 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
+type messageSender interface {
+	tellWithSender(target ActorRef, msg proto.Message, sender ActorRef, msgSnId uint64)
+}
+
 var _ Context = (*contextImpl)(nil)
 
 type contextImpl struct {
@@ -11,22 +15,22 @@ type contextImpl struct {
 	sender     ActorRef
 	msgSnId    uint64
 	message    proto.Message
-	senderFunc iSender
+	senderFunc messageSender
 }
 
 func (x *contextImpl) Reply(message proto.Message) {
 	// Only a reply owned by this sending system can bypass routing. Cross-system
 	// forwarded requests, remote replies and custom senders retain their normal path.
 	if reply, ok := x.sender.(*replyRef); ok {
-		if sys, ok := x.senderFunc.(*system); ok && reply.system == sys && reply.addr == sys.getAddr() {
-			sys.deliverReply(reply.snId, message)
+		if sys, ok := x.senderFunc.(*System); ok && reply.system == sys && reply.addr == sys.addr {
+			sys.pending.deliverReply(reply.snId, message)
 			return
 		}
 	}
 	x.senderFunc.tellWithSender(x.Sender(), message, x.Target(), x.msgSnId)
 }
 
-func newContext(target ActorRef, sender ActorRef, message proto.Message, msgSnId uint64, senderFunc iSender) Context {
+func newContext(target ActorRef, sender ActorRef, message proto.Message, msgSnId uint64, senderFunc messageSender) Context {
 	return &contextImpl{
 		target:     target,
 		sender:     sender,
@@ -52,7 +56,7 @@ func (x *contextImpl) Message() proto.Message {
 	return x.message
 }
 
-func (x *contextImpl) GetMsgSnId() uint64 {
+func (x *contextImpl) MessageID() uint64 {
 	return x.msgSnId
 }
 
@@ -60,4 +64,11 @@ func (x *contextImpl) GetMsgSnId() uint64 {
 // target replies to the original sender. One-shot, not a persistent redirect rule.
 func (x *contextImpl) Forward(target ActorRef) {
 	x.senderFunc.tellWithSender(target, x.message, x.sender, x.msgSnId)
+}
+
+func (x *contextImpl) ReplyError(err error) {
+	if err == nil {
+		return
+	}
+	x.Reply(encodeReplyError(err))
 }

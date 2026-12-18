@@ -4,10 +4,10 @@ import (
 	"slices"
 )
 
-type AddrHash struct{}
+type addrHash struct{}
 
-func newAddrHash() *AddrHash {
-	return &AddrHash{}
+func newAddrHash() *addrHash {
+	return &addrHash{}
 }
 
 // FNV-1a 32-bit constants, matching hash/fnv's New32a.
@@ -49,16 +49,16 @@ func fmix32(h uint32) uint32 {
 	return h
 }
 
-// CalcAddrByKind8Name picks the node owning (kind, name) by rendezvous hashing: highest
+// resolveAddress picks the node owning (kind, name) by rendezvous hashing: highest
 // fmix32(fnv32a(name+address)) wins, so a membership change only moves the departed node's
 // keys. Single pass, zero allocation.
-func (x *AddrHash) CalcAddrByKind8Name(clusterNodes []tNodeState, kind string, name string) string {
+func (x *addrHash) resolveAddress(clusterNodes []nodeState, kind string, name string) string {
 	// hashed once and resumed per candidate: exact same result, half the bytes hashed
 	nameHash := fnv32aStart(name)
 	var maxScore uint32
 	var maxAddr string
 	for i := range clusterNodes {
-		// index, not range-by-value: tNodeState is ~80 bytes
+		// index, not range-by-value: nodeState is ~80 bytes
 		node := &clusterNodes[i]
 		if !slices.Contains(node.Kinds, kind) {
 			continue
@@ -70,7 +70,7 @@ func (x *AddrHash) CalcAddrByKind8Name(clusterNodes []tNodeState, kind string, n
 		}
 		score := fmix32(fnv32aAdd(nameHash, node.Address))
 		// Max by score, then min by address: a total order on per-candidate values, so every
-		// node agrees regardless of iteration order (GetNodes returns random map order).
+		// node agrees regardless of iteration order (nodeSnapshot returns random map order).
 		// maxAddr == "" means only "nothing chosen yet", which is what lets a score of 0 win.
 		if score > maxScore || (score == maxScore && (maxAddr == "" || node.Address < maxAddr)) {
 			maxScore = score

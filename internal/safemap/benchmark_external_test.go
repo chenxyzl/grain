@@ -5,8 +5,8 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/chenxyzl/grain/al/safemap"
-	"github.com/chenxyzl/grain/uuid"
+	"github.com/chenxyzl/grain/internal/safemap"
+	"github.com/chenxyzl/grain/internal/uuid"
 )
 
 const parallelism = 100
@@ -20,9 +20,9 @@ var (
 )
 
 func init() {
-	_ = uuid.Init(1)
+	ids, _ := uuid.NewUUID(1)
 	for i := int64(0); i < maxIdx; i++ {
-		sv := strconv.Itoa(int(uuid.Generate()))
+		sv := strconv.Itoa(int(ids.Generate()))
 		testMap.Set(sv, sv)
 		testStringMap.Set(sv, sv)
 		testIntMap.Set(int(i), sv)

@@ -5,8 +5,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/chenxyzl/grain/al/ringbuffer"
-	"github.com/chenxyzl/grain/message"
+	"github.com/chenxyzl/grain/internal/message"
+	"github.com/chenxyzl/grain/internal/ringbuffer"
 )
 
 // blockingActor parks in its first Receive until released, so its mailbox fills and overflows.
@@ -32,7 +32,7 @@ func TestDeadLetterOnOverflow(t *testing.T) {
 
 	var mu sync.Mutex
 	var got []DeadLetter
-	sys.cfg = &config{
+	sys.config = &config{
 		askTimeout: 5 * time.Second,
 		deadLetterHandler: func(dl DeadLetter) {
 			mu.Lock()
@@ -48,16 +48,16 @@ func TestDeadLetterOnOverflow(t *testing.T) {
 
 		receiver: act,
 	}
-	p.tOpts = newOpts(func() IActor { return act })
-	p._self = newDirectActorRef("local", "dl", "test", sys)
+	p.actorOptions = newOpts(func() Actor { return act })
+	p.selfRef = newDirectActorRef("local", "dl", "test", sys)
 
-	p.receiver._init(p._self)
+	p.receiver._init(p.selfRef)
 	p.initializeScheduling()
 
 	p.init() // schedules Started before business messages
 
 	// first real message: the handler blocks inside Receive holding execution permission
-	p.send(newContext(p._self, nil, &message.Subscribe{EventName: "block"}, sys.nextSnId(), nil))
+	p.send(newContext(p.selfRef, nil, &message.Subscribe{EventName: "block"}, sys.nextSnId(), nil))
 	select {
 	case <-act.enter:
 	case <-time.After(2 * time.Second):
@@ -67,7 +67,7 @@ func TestDeadLetterOnOverflow(t *testing.T) {
 	// the handler holds execution permission: the first sends enqueue, the rest overflow
 	const extra = 10
 	for i := 0; i < extra; i++ {
-		p.send(newContext(p._self, nil, &message.Unsubscribe{EventName: "flood"}, sys.nextSnId(), nil))
+		p.send(newContext(p.selfRef, nil, &message.Unsubscribe{EventName: "flood"}, sys.nextSnId(), nil))
 	}
 
 	mu.Lock()
@@ -95,7 +95,7 @@ func TestDeadLetterOnOverflow(t *testing.T) {
 func TestDeadLetterOnStopped(t *testing.T) {
 	sys := newFakeSys()
 	var got []DeadLetter
-	sys.cfg = &config{
+	sys.config = &config{
 		askTimeout:        5 * time.Second,
 		deadLetterHandler: func(dl DeadLetter) { got = append(got, dl) },
 	}
@@ -105,12 +105,12 @@ func TestDeadLetterOnStopped(t *testing.T) {
 
 		receiver: &blockingActor{enter: make(chan struct{}), release: make(chan struct{})},
 	}
-	p.tOpts = newOpts(func() IActor { return p.receiver })
-	p._self = newDirectActorRef("local", "dl2", "test", sys)
+	p.actorOptions = newOpts(func() Actor { return p.receiver })
+	p.selfRef = newDirectActorRef("local", "dl2", "test", sys)
 
 	p.mailbox.Close() // simulate a stopped mailbox
 
-	p.send(newContext(p._self, nil, &message.Subscribe{EventName: "x"}, sys.nextSnId(), nil))
+	p.send(newContext(p.selfRef, nil, &message.Subscribe{EventName: "x"}, sys.nextSnId(), nil))
 	if len(got) != 1 || got[0].Reason != DeadLetterReasonStopped {
 		t.Fatalf("want one dead letter with reason %q, got %+v", DeadLetterReasonStopped, got)
 	}
@@ -119,7 +119,7 @@ func TestDeadLetterOnStopped(t *testing.T) {
 // A panicking handler must not take down the sender goroutine.
 func TestDeadLetterHandlerPanicRecovered(t *testing.T) {
 	sys := newFakeSys()
-	sys.cfg = &config{
+	sys.config = &config{
 		askTimeout:        5 * time.Second,
 		deadLetterHandler: func(dl DeadLetter) { panic("boom") },
 	}
@@ -129,13 +129,13 @@ func TestDeadLetterHandlerPanicRecovered(t *testing.T) {
 
 		receiver: &blockingActor{enter: make(chan struct{}), release: make(chan struct{})},
 	}
-	p.tOpts = newOpts(func() IActor { return p.receiver })
-	p._self = newDirectActorRef("local", "dl3", "test", sys)
+	p.actorOptions = newOpts(func() Actor { return p.receiver })
+	p.selfRef = newDirectActorRef("local", "dl3", "test", sys)
 
 	p.mailbox.Close()
 
 	// must not panic
-	p.send(newContext(p._self, nil, &message.Subscribe{EventName: "x"}, sys.nextSnId(), nil))
+	p.send(newContext(p.selfRef, nil, &message.Subscribe{EventName: "x"}, sys.nextSnId(), nil))
 }
 
 // slowPreStopActor blocks inside PreStop until released, holding stop() open.
@@ -160,7 +160,7 @@ func TestDeadLetterOnStopWindow(t *testing.T) {
 	sys := newFakeSys()
 	var mu sync.Mutex
 	var got []DeadLetter
-	sys.cfg = &config{
+	sys.config = &config{
 		askTimeout: 5 * time.Second,
 		deadLetterHandler: func(dl DeadLetter) {
 			mu.Lock()

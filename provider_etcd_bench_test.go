@@ -14,18 +14,18 @@ func discardLogger() *slog.Logger {
 	return slog.New(slog.NewTextHandler(io.Discard, nil))
 }
 
-// A cluster ref built per message — which is the documented pattern, since GetClusterActorRef
+// A cluster ref built per message — which is the documented pattern, since ClusterRef
 // keys on things like a player id — starts with an empty address cache, so every send resolves
 // the owning node from scratch. That path must not copy the node table.
 func benchProvider(tb testing.TB, n int) *providerEtcd {
 	tb.Helper()
 	p := &providerEtcd{config: newConfig("bench", "0.0.1", nil)}
 	p.logger = discardLogger()
-	p.nodeMap = make(map[string]tNodeState)
+	p.nodeMap = make(map[string]nodeState)
 	p.localProviderVersion.Store(1)
 	for i := 0; i < n; i++ {
 		id := uint64(i + 1)
-		p.nodeMap[strconv.FormatUint(id, 10)] = tNodeState{
+		p.nodeMap[strconv.FormatUint(id, 10)] = nodeState{
 			NodeId: id, Address: "10.0.0." + strconv.FormatUint(id, 10) + ":5001",
 			Version: "0.0.1", Time: "2026-09-02 10:00:00",
 			Kinds: []string{"player", "room", "guild"},
@@ -35,12 +35,12 @@ func benchProvider(tb testing.TB, n int) *providerEtcd {
 	return p
 }
 
-// GetNodes must hand out the shared snapshot: lock-free and allocation-free.
+// nodeSnapshot must hand out the shared snapshot: lock-free and allocation-free.
 func BenchmarkProviderGetNodes(b *testing.B) {
 	p := benchProvider(b, 10)
 	b.ReportAllocs()
 	for b.Loop() {
-		nodes, _ := p.GetNodes()
+		nodes, _ := p.nodeSnapshot()
 		if len(nodes) != 10 {
 			b.Fatal("bad snapshot")
 		}

@@ -13,20 +13,20 @@ var _ ActorRef = (*replyRef)(nil)
 type replyRef struct {
 	snId   uint64
 	addr   string
-	system ISystem
+	system *System
 }
 
-func newReplyRef(snId uint64, addr string, system ISystem) *replyRef {
+func newReplyRef(snId uint64, addr string, system *System) *replyRef {
 	return &replyRef{snId: snId, addr: addr, system: system}
 }
 
-func (r *replyRef) GetSystem() ISystem    { return r.system }
-func (r *replyRef) GetKind() string       { return defaultReplyKind }
-func (r *replyRef) GetName() string       { return strconv.FormatUint(r.snId, 10) }
-func (r *replyRef) GetDirectAddr() string { return r.addr }
+func (r *replyRef) ownerSystem() *System  { return r.system }
+func (r *replyRef) Kind() string          { return defaultReplyKind }
+func (r *replyRef) Name() string          { return strconv.FormatUint(r.snId, 10) }
+func (r *replyRef) directAddress() string { return r.addr }
 
-// GetId lazily builds the routable id; only needed when serialized for a remote send.
-func (r *replyRef) GetId() string {
+// ID lazily builds the routable id; only needed when serialized for a remote send.
+func (r *replyRef) ID() string {
 	return defaultActDirect + "/" + defaultReplyKind + "/" + strconv.FormatUint(r.snId, 10) + "@" + r.addr
 }
 
@@ -38,5 +38,5 @@ func (r *replyRef) askSnId() uint64 { return r.snId }
 func (r *replyRef) routeCache() *actorRouteCache { return nil }
 
 func (r *replyRef) Tell(msg proto.Message) {
-	r.system.getSender().tell(r, msg)
+	r.system.tell(r, msg)
 }

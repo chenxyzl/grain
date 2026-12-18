@@ -4,14 +4,14 @@ import (
 	"strconv"
 	"testing"
 
-	"github.com/chenxyzl/grain/uuid"
+	"github.com/chenxyzl/grain/internal/uuid"
 )
 
 // newMemberProvider marks ids as taken, keyed the way parseWatch keys them (the id itself).
 func newMemberProvider(takenIds ...uint64) *providerEtcd {
-	p := &providerEtcd{nodeMap: map[string]tNodeState{}}
+	p := &providerEtcd{nodeMap: map[string]nodeState{}}
 	for _, id := range takenIds {
-		p.nodeMap[strconv.FormatUint(id, 10)] = tNodeState{NodeId: id}
+		p.nodeMap[strconv.FormatUint(id, 10)] = nodeState{NodeId: id}
 	}
 	return p
 }
@@ -48,17 +48,14 @@ func TestFreeNodeIds(t *testing.T) {
 
 // The claimable range must stay inside uuid's node field, or a node publishes an id then panics.
 func TestClaimableNodeIdsAreAcceptedByUuid(t *testing.T) {
-	// uuid.Init mutates process-global generator state other tests rely on
-	t.Cleanup(func() { _ = uuid.Init(1) })
-
 	free := newMemberProvider().freeNodeIds()
 	for _, id := range []uint64{free[0], free[len(free)-1]} {
-		if err := uuid.Init(id); err != nil {
-			t.Errorf("claimable node id %d rejected by uuid.Init: %v", id, err)
+		if _, err := uuid.NewUUID(id); err != nil {
+			t.Errorf("claimable node id %d rejected by uuid.NewUUID: %v", id, err)
 		}
 	}
-	if err := uuid.Init(uuid.MaxNodeMax() + 1); err == nil {
-		t.Error("uuid.Init should reject an id above MaxNodeMax; the claimable range is only " +
+	if _, err := uuid.NewUUID(uuid.MaxNodeMax() + 1); err == nil {
+		t.Error("uuid.NewUUID should reject an id above MaxNodeMax; the claimable range is only " +
 			"safe because it stops there")
 	}
 }

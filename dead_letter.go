@@ -1,7 +1,7 @@
 package grain
 
 import (
-	"github.com/chenxyzl/grain/ghelper"
+	"github.com/chenxyzl/grain/internal/ghelper"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -13,7 +13,7 @@ const (
 	// target — a local actor that already stopped, or a cluster grain that could not be activated.
 	DeadLetterReasonNotFound = "actor not found"
 	// DeadLetterReasonNoOwner: the target is a cluster ref whose kind no node in the cluster
-	// hosts, so there is nowhere to route it. Usually a missing WithConfigKind.
+	// hosts, so there is nowhere to route it. Usually a missing WithKind.
 	DeadLetterReasonNoOwner = "kind not hosted by any node"
 	// DeadLetterReasonUnreachable: the outbound stream to the target's node is not open, so the
 	// message cannot leave this node.
@@ -21,7 +21,7 @@ const (
 )
 
 // DeadLetter describes an undeliverable message, surfaced to the DeadLetterHandler set via
-// WithConfigDeadLetter (defaults to a WARN log).
+// WithDeadLetter (defaults to a WARN log).
 type DeadLetter struct {
 	Target ActorRef // intended recipient; for a cross-node send the REMOTE actor
 	// Owner is the actor whose mailbox actually rejected it — on the outbound path the local
@@ -46,8 +46,8 @@ type DeadLetterHandler func(DeadLetter)
 // through it, so a monitoring hook sees all of them. It deliberately does NOT fail a waiting Ask —
 // callers reply the specific error that fits their case (errActorNotFound, errKindNotInCluster,
 // ...), which tells the asker more than a generic reason string would.
-func (x *system) emitDeadLetter(dl DeadLetter) {
-	if h := x.getConfig().deadLetterHandler; h != nil {
+func (x *System) emitDeadLetter(dl DeadLetter) {
+	if h := x.config.deadLetterHandler; h != nil {
 		defer func() {
 			if err := recover(); err != nil {
 				x.Logger().Error("dead letter handler panic",

@@ -5,26 +5,26 @@ import (
 	"testing"
 	"time"
 
-	"github.com/chenxyzl/grain/al/ringbuffer"
+	"github.com/chenxyzl/grain/internal/ringbuffer"
 )
 
 var errFakeRegister = errors.New("fake: etcd said no")
 
-// newTestProcessorWithOpts is newTestProcessor with caller-supplied tOpts, so a test can
+// newTestProcessorWithOpts is newTestProcessor with caller-supplied actorOptions, so a test can
 // inject its own registerToCluster / unRegisterFromCluster and a cluster self-ref.
-func newTestProcessorWithOpts(sys *fakeSys, r IActor, mailbox int, opts tOpts) *processorMailBox {
+func newTestProcessorWithOpts(sys *System, r Actor, mailbox int, opts actorOptions) *processorMailBox {
 	p := &processorMailBox{
 		system:  sys,
 		mailbox: ringbuffer.New[Context](int64(mailbox), int64(mailbox)*1024),
 
 		receiver: r,
 	}
-	p.tOpts = opts
+	p.actorOptions = opts
 
-	p.receiver._init(opts._self)
+	p.receiver._init(opts.selfRef)
 	p.initializeScheduling()
 
-	sys.reg.processes.Set(opts._self.GetId(), p)
+	sys.registry.processes.Set(opts.selfRef.ID(), p)
 	return p
 }
 
@@ -48,28 +48,28 @@ func waitFor(t *testing.T, cond func() bool, what string) {
 }
 
 // txnProvider implements only the two txn primitives with etcd's real semantics: setTxn is
-// create-only, removeTxn is compare-value-then-delete. Anything else hits the nil iProvider.
+// create-only, removeTxn is compare-value-then-delete. Anything else hits the nil clusterProvider.
 type txnProvider struct {
-	iProvider
+	clusterProvider
 	kv map[string]string
 }
 
 func newTxnProvider() *txnProvider { return &txnProvider{kv: map[string]string{}} }
 
-func (f *txnProvider) setTxn(key, val string) bool {
+func (f *txnProvider) setTxn(key, val string) (bool, error) {
 	if _, exists := f.kv[key]; exists {
-		return false
+		return false, nil
 	}
 	f.kv[key] = val
-	return true
+	return true, nil
 }
 
-func (f *txnProvider) removeTxn(key, val string) bool {
+func (f *txnProvider) removeTxn(key, val string) (bool, error) {
 	if cur, exists := f.kv[key]; !exists || cur != val {
-		return false
+		return false, nil
 	}
 	delete(f.kv, key)
-	return true
+	return true, nil
 }
 
 // nodeCfg is a config as it looks on a node hosting kind "player" at addr.
@@ -146,15 +146,15 @@ func TestLoserCannotDeleteWinnersGrainLock(t *testing.T) {
 // lifeStarted gates PreStop, so a transient etcd error cannot release a lock never held.
 func TestFailedRegistrationSkipsUnregister(t *testing.T) {
 	sys := newFakeSys()
-	sys.cfg = nodeCfg("10.0.0.1:5000")
+	sys.config = nodeCfg("10.0.0.1:5000")
 
 	var unregisterCalls int
 	ref := newClusterActorRef("player", "123", sys)
-	opts := newOpts(func() IActor { return &replier{} }, withOptsClusterSelf(ref))
-	opts.registerToCluster = func(iProvider, *config, ActorRef) error {
+	opts := newOpts(func() Actor { return &replier{} }, withOptsClusterSelf(ref))
+	opts.registerToCluster = func(activationRegistry, *config, ActorRef) error {
 		return errFakeRegister
 	}
-	opts.unRegisterFromCluster = func(iProvider, *config, ActorRef) error {
+	opts.unRegisterFromCluster = func(activationRegistry, *config, ActorRef) error {
 		unregisterCalls++
 		return nil
 	}
@@ -174,13 +174,13 @@ func TestFailedRegistrationSkipsUnregister(t *testing.T) {
 // a stale lock until the node's lease expires.
 func TestSuccessfulRegistrationDoesUnregister(t *testing.T) {
 	sys := newFakeSys()
-	sys.cfg = nodeCfg("10.0.0.1:5000")
+	sys.config = nodeCfg("10.0.0.1:5000")
 
 	var unregisterCalls int
 	ref := newClusterActorRef("player", "456", sys)
-	opts := newOpts(func() IActor { return &replier{} }, withOptsClusterSelf(ref))
-	opts.registerToCluster = func(iProvider, *config, ActorRef) error { return nil }
-	opts.unRegisterFromCluster = func(iProvider, *config, ActorRef) error {
+	opts := newOpts(func() Actor { return &replier{} }, withOptsClusterSelf(ref))
+	opts.registerToCluster = func(activationRegistry, *config, ActorRef) error { return nil }
+	opts.unRegisterFromCluster = func(activationRegistry, *config, ActorRef) error {
 		unregisterCalls++
 		return nil
 	}

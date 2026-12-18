@@ -1,4 +1,7 @@
 # Grain[[中文文档]](https://github.com/chenxyzl/grain/tree/main//README_ZH.md)
+
+[Architecture diagrams (Chinese)](docs/architecture.md)
+
 - default distributed actor framework.
 - easy to use. (only etcd needs to be provided)
 - highly scalable.
@@ -12,218 +15,122 @@
 - an etcd cluster (used for member discovery / cluster addressing)
 
 # Install
-- go get github.com/chenxyzl/grain/...
+Use Go 1.27 with a local checkout. The workspace links the library and example modules.
 
 # Messaging APIs at a glance
 - `ref.Tell(msg)` — fire-and-forget send to an actor (method on `ActorRef`).
 - `x.Self()` — inside an actor, its own `ActorRef`. Everything reference-shaped goes
-  through it: `x.Self().Tell(m)`, `x.Self().GetId()`. `BaseActor` no longer embeds
+  through it: `x.Self().Tell(m)`, `x.Self().ID()`. `BaseActor` no longer embeds
   `ActorRef`, so a user actor is not itself an `ActorRef` any more.
 - `ctx.Reply(msg)` — reply to the current request (inside `Receive`).
 - `x.Ask[T](target, msg)` — **reentrant** blocking request/reply, usable from inside
   `Receive` (method on `BaseActor`). While it waits, the actor yields its turn so
   other messages (including a reply looping back to itself) are processed, then
-  resumes — no deadlock, still single-threaded. Returns `(T, *message.ErrCode)`.
+  resumes — no deadlock, still single-threaded. Returns `(T, error)`.
   `T` is the expected reply type and must be written explicitly, as it cannot be
   inferred from the arguments.
-- `grain.NoReentryAsk[T](target, msg)` — blocking request/reply for **non-actor**
+- `grain.Ask[T](ctx, target, msg)` — blocking request/reply for **non-actor**
   callers (e.g. `main`, a client). NOT reentrant — do not call from inside an
-  actor's `Receive`/`Started`. Returns `(T, *message.ErrCode)`.
+  actor's `Receive`/`Started`. Returns `(T, error)`.
 
-> All request/reply errors are returned as `*message.ErrCode` (nil = success),
-> never panicked; runtime failures (timeout / remote error / type mismatch) are
-> classified there.
->
-> ⚠️ **Do not mutate the returned `*message.ErrCode`.** Framework errors such as
-> "actor not found" are shared preallocated values, and `ErrCode` has exported
-> fields — writing to `err.Des` corrupts it for every later `Ask` in the process.
-> To add context, build a new `ErrCode` from `err.Code` / `err.Des`.
->
-> To test for a specific failure, use `errors.Is(err, message.CodeActorNotFound)` —
-> matching is by code, so the description is ignored and wrapping is followed. To
-> branch over several codes, `switch code, _ := message.CodeOf(err); code`.
+Match failures with `errors.Is(err, grain.ErrActorNotFound)`, `grain.ErrAskTimeout` or `grain.ErrSystemStopping`. Use `ctx.ReplyError(err)` to reply with an error. Canceling an external Ask stops the wait. A delivered message may still execute.
 
 > ⚠️ **`x.Ask` is only allowed while the actor is running** — from a normal handler.
 > From `Started()` or `PreStop()` it sends nothing and returns
-> `message.CodeAskNotRunning` immediately. In `Started()` reentrancy is off (a
+> `grain.ErrAskNotRunning` immediately. In `Started()` reentrancy is off (a
 > handler must not run against half-initialized state) so the actor cannot answer
 > incoming requests; in `PreStop()` blocking would re-enter the stop path. To Ask at
 > startup, self-`Tell` from `Started()` and Ask when handling that message. `Tell` is
 > unrestricted in every phase. See docs/reentrancy.md.
 
+## Lifecycle
+
+`NewSystem` validates options and returns `(*grain.System, error)`. Start each system once. The context passed to `Start(ctx)` only governs startup. Handle OS signals in the application and call `Shutdown(ctx)`. Multiple callers may wait concurrently. Cleanup continues after a caller times out. The system also initiates shutdown on fatal internal errors. After `Done()` closes, call `Shutdown` to read the final result.
+
+`Spawn`, `SpawnNamed` and `ClusterRef` return `(grain.ActorRef, error)`. Mailboxes require `1 <= initial <= max`. `WatchNodeExtData(ctx, key, handler)` blocks and invokes callbacks serially on the caller's goroutine until cancellation or failure. `grain.NodePut` and `grain.NodeDelete` distinguish empty values from deletions.
+
 # Config options
-Passed to `NewSystem(clusterName, version, clusterUrls, opts...)`.
+Passed to `NewSystem(clusterName, opts...)`.
 
 | option | default | what it controls |
 | --- | --- | --- |
-| `WithConfigKind(name, producer, opts...)` | — | registers a cluster actor kind |
-| `WithConfigAskTimeout(d)` | `3s` | how long a blocking `Ask` waits for its reply |
-| `WithConfigStopWaitTimeSecond(n)` | `3` | seconds to wait for actors to drain on shutdown |
-| `WithConfigGrpcListenAddr(addr)` | `":0"` | host:port the node's grpc server binds. Also decides what peers are told to dial: a specific host is advertised as given, a wildcard is advertised as the top inner IP (loopback if there is none). Default means kernel-assigned port, so two nodes can share a host |
-| `WithConfigEtcdLeaseTTLSecond(n)` | `10` | TTL of the lease this node's member key hangs off — the worst-case window in which peers keep routing to a node that died without unregistering |
-| `WithConfigEtcdDialTimeout(d)` | `10s` | bounds the initial etcd connect and the lease revoke on shutdown |
-| `WithConfigGrpcDialOptions(...)` | insecure creds | **appends** dial options for outbound peer streams |
-| `WithConfigGrpcCallOptions(...)` | — | appends call options for outbound peer streams |
-| `WithConfigLogger(l)` | `slog.Default()`, read at `Start()` | the logger the system, the cluster provider and every actor derive from. Use it to avoid the ordering rule `InitLog` imposes — see below |
-| `WithConfigDeadLetter(h)` | log at WARN | handler for undeliverable messages (mailbox overflow, send to a stopped actor). Runs on the sender's goroutine — keep it fast |
+| `WithEtcdEndpoints(urls...)` | required | etcd endpoints |
+| `WithVersion(v)` | empty | node version |
+| `WithEtcdRequestTimeout(d)` | `3s` | per-request etcd timeout |
+| `WithKind(name, producer, opts...)` | — | registers a cluster actor kind |
+| `WithAskTimeout(d)` | `3s` | how long a blocking `Ask` waits for its reply |
+| `WithShutdownTimeout(d)` | `10s` | one budget for ordinary actors, another shared by late actors, event stream and writers |
+| `WithGRPCListenAddr(addr)` | `":0"` | host:port the node's grpc server binds. Also decides what peers are told to dial: a specific host is advertised as given, a wildcard is advertised as the top inner IP (loopback if there is none). Default means kernel-assigned port, so two nodes can share a host |
+| `WithEtcdLeaseTTL(d)` | `10s` | Positive whole seconds only. TTL of the lease this node's member key hangs off — the worst-case window in which peers keep routing to a node that died without unregistering |
+| `WithEtcdDialTimeout(d)` | `10s` | bounds the initial etcd connect and the lease revoke on shutdown |
+| `WithGRPCDialOptions(...)` | insecure creds | **appends** dial options for outbound peer streams |
+| `WithGRPCCallOptions(...)` | — | appends call options for outbound peer streams |
+| `WithLogger(l)` | `slog.Default()`, read at `Start(ctx)` | the logger the system, the cluster provider and every actor derive from. |
+| `WithDeadLetter(h)` | log at WARN | handler for undeliverable messages (mailbox overflow, send to a stopped actor). Runs on the sender's goroutine — keep it fast |
 
-> ⚠️ **`InitLog` is order-sensitive; `WithConfigLogger` is not.** `InitLog` calls
-> `slog.SetDefault`, and the system reads that global when it builds its logger in
-> `Start()`. Call `InitLog` *after* `Start()` and your own slog lines move to the new
-> handler while the framework's silently keep going to the old one. Either call `InitLog`
-> before `Start()`, or skip the global entirely:
-> `grain.WithConfigLogger(grain.NewLogger("./game.log", slog.LevelInfo))`.
+Use `grain.WithLogger(grain.NewLogger("./game.log", slog.LevelInfo))` to rotate logs for one system.
+
+Local actors default to `local`. Use `WithKindName("player")` for a custom kind. Explicitly specifying `local`, `system`, `reply` or `write_stream` returns `grain.ErrInvalidName`. Register cluster kinds with `WithKind`.
+
+`Start` waits for RPC, membership and event subscription watches to initialize. On failure it rolls back resources and returns an error. Applications should report that error and exit. If the event watch drops, the system reloads its snapshot and shuts down if recovery fails. `WatchNodeExtData` matches a complete subkey. An empty key selects all subkeys.
+
 
 > A node behind NAT or a container port mapping is not covered by
-> `WithConfigGrpcListenAddr`: the reachable address is not one the process can observe.
+> `WithGRPCListenAddr`: the reachable address is not one the process can observe.
 > A separate advertise address does not exist yet.
 
 # Example:
 
-## examples/first(tell & ask/reply)
-warning: running etcd first
-- define actor:
-``` go file:hello_actor.go
-package share_actor
+## Quick start
 
-import (
-"examples/testpb"
-"fmt"
+Start etcd locally and run `go run ./hello_first` from `examples/`. See [HelloActor](examples/share_actor/hello_actor.go) for the actor implementation. For the cluster example run the [server](examples/hello_cluster/server/main.go) and [client](examples/hello_cluster/client/main.go) separately.
 
-"github.com/chenxyzl/grain"
-"google.golang.org/protobuf/proto"
-)
-
-type HelloActor struct{ grain.BaseActor }
-
-func (x *HelloActor) Started() { x.Logger().Info("Started") }
-func (x *HelloActor) PreStop() { x.Logger().Info("PreStop") }
-func (x *HelloActor) Receive(context grain.Context) {
-switch msg := context.Message().(type) {
-case *testpb.HelloAsk: //ask-reply
-x.Logger().Info("recv ask", "message", context.Message())
-context.Reply(&testpb.HelloReply{Name: "reply hello to " + context.Sender().GetName()})
-case *testpb.Hello: //tell
-x.Logger().Info("recv tell", "message", context.Message())
-default:
-panic(fmt.Sprintf("not register msg type, msgType:%v, msg:%v", proto.MessageName(msg), msg))
-}
-}
-```
-
-- use:
-``` go
+```go
 package main
 
 import (
-"examples/share_actor"
-"examples/testpb"
+	"context"
+	"os"
+	"os/signal"
+	"syscall"
 
-"github.com/chenxyzl/grain"
+	"examples/share_actor"
+	"examples/testpb"
+
+	"github.com/chenxyzl/grain"
 )
 
 func main() {
-//warning: etcd url
-//create system
-system := grain.NewSystem("hello_first", "0.0.1", []string{"127.0.0.1:2379"})
-//start
-system.Start()
-//create a actor and return a actorRef
-actorRef := system.Spawn(func() grain.IActor { return &share_actor.HelloActor{} })
-//tell
-actorRef.Tell(&testpb.Hello{Name: "hello tell"})
-//ask
-reply, err := grain.NoReentryAsk[*testpb.HelloReply](actorRef, &testpb.HelloAsk{Name: "hello ask"})
-if err != nil {
-panic(err)
+
+	system, err := grain.NewSystem("hello_first", grain.WithVersion("0.0.1"), grain.WithEtcdEndpoints("127.0.0.1:2379"))
+	if err != nil {
+		panic(err)
+	}
+	if err = system.Start(context.Background()); err != nil {
+		panic(err)
+	}
+
+	actorRef, err := system.Spawn(func() grain.Actor { return &share_actor.HelloActor{} })
+	if err != nil {
+		panic(err)
+	}
+	actorRef.Tell(&testpb.Hello{Name: "hello tell"})
+	reply, err := grain.Ask[*testpb.HelloReply](context.Background(), actorRef, &testpb.HelloAsk{Name: "hello ask"})
+	if err != nil {
+		panic(err)
+	}
+	system.Logger().Info("reply:", "message", reply)
+
+	signals, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer cancel()
+	select {
+	case <-signals.Done():
+	case <-system.Done():
+	}
+	if err := system.Shutdown(context.Background()); err != nil {
+		panic(err)
+	}
 }
-system.Logger().Info("reply:", "message", reply)
-//waiting ctrl+c
-system.WaitStopSignal(nil, nil)
-}
-```
-## examples/cluster
-warning: running etcd first
-warning: define actor(same as above, ignore)
-
-- cluster server
-``` go
-package main
-
-import (
-"examples/share_actor"
-"log/slog"
-
-"github.com/chenxyzl/grain"
-)
-
-func main() {
-grain.InitLog("./test.log", slog.LevelInfo)
-//system
-system := grain.NewSystem("hello_cluster", "0.0.1", []string{"127.0.0.1:2379"},
-grain.WithConfigKind("player", func() grain.IActor { return &share_actor.HelloActor{} }))
-//start
-system.Logger().Warn("system starting")
-system.Start()
-system.Logger().Warn("system started successfully")
-//wait ctrl+c
-system.WaitStopSignal(nil, nil)
-//
-system.Logger().Warn("system stopped successfully")
-}
-
-```
-- cluster client
-``` go
-package main
-
-import (
-"examples/testpb"
-"log/slog"
-"strconv"
-"time"
-
-"github.com/chenxyzl/grain"
-)
-
-func main() {
-grain.InitLog("./test.log", slog.LevelInfo)
-//new system
-system := grain.NewSystem("hello_cluster", "0.0.1", []string{"127.0.0.1:2379"},
-grain.WithConfigAskTimeout(time.Second*1))
-//start
-system.Logger().Warn("system starting")
-system.Start()
-system.Logger().Warn("system started successfully")
-//get a cluster actorRef
-actorRef := system.GetClusterActorRef("player", "123456")
-if actorRef == nil {
-panic("GetClusterActorRef failed")
-}
-//
-go func() {
-c := time.NewTicker(3 * time.Second)
-times := 0
-for range c.C {
-times++
-//tell
-actorRef.Tell(&testpb.Hello{Name: "hello tell, times:" + strconv.Itoa(times)})
-//ask
-system.Logger().Info("ask: ", "target", actorRef)
-reply, err := grain.NoReentryAsk[*testpb.HelloReply](actorRef, &testpb.HelloAsk{Name: "xxx, times:" + strconv.Itoa(times)})
-if err != nil {
-system.Logger().Error(err.Error())
-}
-system.Logger().Info("reply:", "message", reply)
-}
-}()
-
-//wait ctrl+c
-system.WaitStopSignal(nil, nil)
-//
-system.Logger().Warn("system stopped successfully")
-}
-
 ```
 
 ## examples/hello_reentry (reentrant ask)
@@ -256,6 +163,9 @@ ctx.Reply(&testpb.HelloReplyA2B{Name: "HelloReplyA2B"})
 > See docs/reentrancy.md for how the scheduler and execution-permission protocol works.
 
 ## examples/pubsub
+
+`System.Subscribe` binds to an actor ID. A replacement at the same address inherits subscriptions. Call `System.Unsubscribe` in `PreStop` to request cleanup when the activation stops. The event stream processes this asynchronously.
+
 - subscribe event  
 $system.Subscribe(ref ActorRef, message proto.Message)
 - publish local event  
@@ -266,16 +176,8 @@ $system.PublishGlobal(message proto.Message)
 $system.Unsubscribe(ref ActorRef, message proto.Message)
 
 ## examples/schedule
-- actor schedule once  
-$actor.ScheduleSelfOnce(delay time.Duration, msg proto.Message)
-- system schedule once  
-$system.GetScheduler().ScheduleOnce($actorRef, `/*more params like above*/`)
-- actor schedule repeat  
-$actor.ScheduleSelfRepeated(delay time.Duration, interval time.Duration, msg proto.Message)  
-- system schedule repeat  
-$system.GetScheduler().ScheduleRepeated($actorRef, `/*more params like above*/`)
-- cancel schedule  
-CancelScheduleFunc()
+
+Actor schedules end with their activation. Jobs created through `system.ScheduleOnce` / `system.ScheduleRepeated` end with the system. Both scheduling methods return `(context.CancelFunc, error)`. Check the error before using the cancel function, which is nil on failure. Repeated jobs require a positive interval. See the [schedule example](examples/schedule/main.go).
 
 > ⚠️ **The scheduled message is delivered as-is, never copied.** `ScheduleRepeated`
 > hands the target the *same* instance on every tick, and the caller keeps its own
@@ -321,11 +223,16 @@ per-message scheduler/worker exchange or idle-timeout setting. Actor state and
 lifecycle survive drainer restarts.
 
 `BaseActor.Ask` rejects child-goroutine and wrong-actor calls with
-`message.CodeAskInvalidContext`. New Asks after shutdown closes registration
-return `message.CodeSystemStopping`. Admission closes before PreStop, so messages
+`grain.ErrAskInvalidContext`. New Asks after shutdown closes registration
+return `grain.ErrSystemStopping`. Admission closes before PreStop, so messages
 sent during cleanup immediately become stopped dead letters.
 
 Execution identity uses an actor-local owner ID and execution pointer, validated
 with ordinary `routine.Goid()`, without a global scope map. It works inside pprof.Do;
 no routinex compiler is required. See [execution semantics](docs/reentrancy.md)
 and [scheduler measurements](docs/scheduler-performance.md).
+
+
+## Integration tests
+
+Run `GRAIN_TEST_ETCD=127.0.0.1:2379 go test -race ./...` against a test instance of etcd from the root and again from `examples/`. Tests requiring etcd skip when the variable is unset.

@@ -1,7 +1,8 @@
 package main
 
 import (
-	"examples/testpb"
+	"context"
+	"flag"
 	"fmt"
 	"log/slog"
 	"runtime"
@@ -9,6 +10,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"examples/testpb"
 
 	"github.com/chenxyzl/grain"
 )
@@ -32,7 +35,7 @@ var (
 )
 
 type TestSystem struct {
-	system grain.ISystem
+	system *grain.System
 	actors []grain.ActorRef
 }
 
@@ -56,33 +59,44 @@ func (x *HelloActor) Receive(context grain.Context) {
 	}
 }
 
-func init() {
+func setupActors() {
 	runtime.GOMAXPROCS(runtime.NumCPU() * 2)
-	//actor.InitLog("./test.log")
 	slog.SetLogLoggerLevel(slog.LevelWarn)
-	testSystem.system = grain.NewSystem("hello", "0.0.1", []string{"127.0.0.1:2379"},
-		grain.WithConfigAskTimeout(askTimeout),
-		grain.WithConfigDeadLetter(func(dl grain.DeadLetter) {
+	var err error
+	testSystem.system, err = grain.NewSystem("hello", grain.WithVersion("0.0.1"), grain.WithEtcdEndpoints("127.0.0.1:2379"),
+		grain.WithAskTimeout(askTimeout),
+		grain.WithDeadLetter(func(dl grain.DeadLetter) {
 			deadLetters.Add(1)
 			if deadLetterSampled.CompareAndSwap(false, true) {
 				deadLetterReason.Store(dl.Reason)
 			}
 		}))
+	if err != nil {
+		panic(err)
+	}
 	testSystem.system.Logger().Warn("system starting")
-	testSystem.system.Start()
+	if err = testSystem.system.Start(context.Background()); err != nil {
+		panic(err)
+	}
 	testSystem.system.Logger().Warn("system started successfully")
 
 	for i := int64(0); i < actorCount; i++ {
-		actorRef := testSystem.system.Spawn(func() grain.IActor { return &HelloActor{} }, spawnOpts()...)
+		actorRef, err := testSystem.system.Spawn(func() grain.Actor { return &HelloActor{} }, spawnOpts()...)
+		if err != nil {
+			panic(err)
+		}
 		testSystem.actors = append(testSystem.actors, actorRef)
 	}
 }
 
-func spawnOpts() []grain.KindOptFunc {
-	return []grain.KindOptFunc{grain.WithOptsMailboxSize(mailboxSize)}
+func spawnOpts() []grain.ActorOption {
+	return []grain.ActorOption{grain.WithMailboxSize(mailboxSize)}
 }
 func BenchmarkSendOne(b *testing.B) {
-	actorRef := testSystem.system.Spawn(func() grain.IActor { return &HelloActor{} }, spawnOpts()...)
+	actorRef, err := testSystem.system.Spawn(func() grain.Actor { return &HelloActor{} }, spawnOpts()...)
+	if err != nil {
+		panic(err)
+	}
 	b.ResetTimer()
 	for range b.N {
 		actorRef.Tell(helloSend)
@@ -101,10 +115,13 @@ func BenchmarkSendMore(b *testing.B) {
 	})
 }
 func BenchmarkAskOne(b *testing.B) {
-	actorRef := testSystem.system.Spawn(func() grain.IActor { return &HelloActor{} }, spawnOpts()...)
+	actorRef, err := testSystem.system.Spawn(func() grain.Actor { return &HelloActor{} }, spawnOpts()...)
+	if err != nil {
+		panic(err)
+	}
 	b.ResetTimer()
 	for range b.N {
-		reply, err := grain.NoReentryAsk[*testpb.HelloReply](actorRef, helloAsk)
+		reply, err := grain.Ask[*testpb.HelloReply](context.Background(), actorRef, helloAsk)
 		if reply == nil {
 			b.Error(err)
 		}
@@ -118,7 +135,7 @@ func BenchmarkAskMore(b *testing.B) {
 			v := atomic.AddInt64(&idx, 1) % actorCount
 			_ = v
 			actorRef := testSystem.actors[v]
-			reply, err := grain.NoReentryAsk[*testpb.HelloReply](actorRef, helloAsk)
+			reply, err := grain.Ask[*testpb.HelloReply](context.Background(), actorRef, helloAsk)
 			if reply == nil {
 				b.Error(err)
 			}
@@ -127,6 +144,12 @@ func BenchmarkAskMore(b *testing.B) {
 }
 
 func TestMain(m *testing.M) {
+	flag.Parse()
+	if flag.Lookup("test.bench").Value.String() == "" {
+		m.Run()
+		return
+	}
+	setupActors()
 	testSystem.system.Logger().Info("test init")
 	exitCode := m.Run()
 	// non-zero means the send rate outran consumption and filled the mailbox
@@ -137,6 +160,8 @@ func TestMain(m *testing.M) {
 		fmt.Printf("[deadletter] total=0 (no overflow; mailboxSize=%d)\n", mailboxSize)
 	}
 	testSystem.system.Logger().Info("test end with code:" + strconv.Itoa(exitCode))
-	testSystem.system.ForceStop(nil)
+	if err := testSystem.system.Shutdown(context.Background()); err != nil {
+		panic(err)
+	}
 	testSystem.system.Logger().Info("test exit")
 }

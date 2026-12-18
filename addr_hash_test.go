@@ -10,8 +10,8 @@ import (
 // calcAddrReference is the previous implementation, kept verbatim as an oracle. The
 // rewrite is a pure optimisation, so any difference in the chosen owner is a bug that
 // would silently re-shard a live cluster.
-func calcAddrReference(clusterNodes []tNodeState, kind string, name string) string {
-	var nodes = make([]tNodeState, 0, len(clusterNodes))
+func calcAddrReference(clusterNodes []nodeState, kind string, name string) string {
+	var nodes = make([]nodeState, 0, len(clusterNodes))
 	for _, state := range clusterNodes {
 		if slices.Contains(state.Kinds, kind) {
 			nodes = append(nodes, state)
@@ -72,10 +72,10 @@ func TestFnv32aTwoMatchesStdlib(t *testing.T) {
 func TestCalcAddrMatchesReferenceImplementation(t *testing.T) {
 	h := newAddrHash()
 
-	mkNodes := func(n int, kinds func(i int) []string) []tNodeState {
-		out := make([]tNodeState, 0, n)
+	mkNodes := func(n int, kinds func(i int) []string) []nodeState {
+		out := make([]nodeState, 0, n)
 		for i := range n {
-			out = append(out, tNodeState{
+			out = append(out, nodeState{
 				NodeId:  uint64(i + 1),
 				Address: "10.10." + strconv.Itoa(i/256) + "." + strconv.Itoa(i%256) + ":" + strconv.Itoa(50000+i),
 				Kinds:   kinds(i),
@@ -84,7 +84,7 @@ func TestCalcAddrMatchesReferenceImplementation(t *testing.T) {
 		return out
 	}
 
-	sets := map[string][]tNodeState{
+	sets := map[string][]nodeState{
 		"empty":            {},
 		"one match":        mkNodes(1, func(int) []string { return []string{"player"} }),
 		"one no-match":     mkNodes(1, func(int) []string { return []string{"other"} }),
@@ -109,7 +109,7 @@ func TestCalcAddrMatchesReferenceImplementation(t *testing.T) {
 		for i := range 2000 {
 			name := strconv.Itoa(i * 104729)
 			want := calcAddrReference(nodes, "player", name)
-			got := h.CalcAddrByKind8Name(nodes, "player", name)
+			got := h.resolveAddress(nodes, "player", name)
 			if got != want {
 				t.Fatalf("%s: name=%q -> %q, reference -> %q", label, name, got, want)
 			}
@@ -117,13 +117,13 @@ func TestCalcAddrMatchesReferenceImplementation(t *testing.T) {
 	}
 }
 
-// TestCalcAddrIsOrderIndependent: GetNodes returns nodes in random map order, so every
+// TestCalcAddrIsOrderIndependent: nodeSnapshot returns nodes in random map order, so every
 // node in the cluster must still agree on the owner.
 func TestCalcAddrIsOrderIndependent(t *testing.T) {
 	h := newAddrHash()
-	nodes := make([]tNodeState, 0, 12)
+	nodes := make([]nodeState, 0, 12)
 	for i := range 12 {
-		nodes = append(nodes, tNodeState{
+		nodes = append(nodes, nodeState{
 			NodeId:  uint64(i + 1),
 			Address: "10.0.0." + strconv.Itoa(i+1) + ":5000",
 			Kinds:   []string{"player"},
@@ -132,11 +132,11 @@ func TestCalcAddrIsOrderIndependent(t *testing.T) {
 	shuffled := slices.Clone(nodes)
 	for i := range 500 {
 		name := strconv.Itoa(i * 31337)
-		want := h.CalcAddrByKind8Name(nodes, "player", name)
+		want := h.resolveAddress(nodes, "player", name)
 		// rotate to get a different ordering without a RNG (Math.random is unavailable
 		// in some sandboxes and determinism is nicer anyway).
 		shuffled = append(shuffled[1:], shuffled[0])
-		if got := h.CalcAddrByKind8Name(shuffled, "player", name); got != want {
+		if got := h.resolveAddress(shuffled, "player", name); got != want {
 			t.Fatalf("name=%q: order changed the owner (%q vs %q)", name, got, want)
 		}
 	}
@@ -159,9 +159,9 @@ func TestForwardingCannotLoop(t *testing.T) {
 		trials    = 20000
 		kind      = "player"
 	)
-	all := make([]tNodeState, nodeCount)
+	all := make([]nodeState, nodeCount)
 	for i := range all {
-		all[i] = tNodeState{
+		all[i] = nodeState{
 			NodeId:  uint64(i + 1),
 			Address: "10.0.0." + strconv.Itoa(i+1) + ":" + strconv.Itoa(5000+i),
 			Kinds:   []string{kind},
@@ -175,9 +175,9 @@ func TestForwardingCannotLoop(t *testing.T) {
 	longest := 0
 	for trial := range trials {
 		// one arbitrary view per node; the ONLY thing preserved is "a node sees itself"
-		views := make([][]tNodeState, nodeCount)
+		views := make([][]nodeState, nodeCount)
 		for i := range all {
-			v := []tNodeState{all[i]}
+			v := []nodeState{all[i]}
 			for j := range all {
 				if j != i && next()%2 == 0 {
 					v = append(v, all[j])
@@ -200,7 +200,7 @@ func TestForwardingCannotLoop(t *testing.T) {
 					trial, all[cur].Address, firstHop, hops, name)
 			}
 			seen[cur] = hops
-			owner := hash.CalcAddrByKind8Name(views[cur], kind, name)
+			owner := hash.resolveAddress(views[cur], kind, name)
 			if owner == all[cur].Address {
 				break // this node activates locally: chain ends
 			}
@@ -229,14 +229,14 @@ func TestForwardingCannotLoop(t *testing.T) {
 // a "smarter" balancing change breaks first — and that the selection equals the max score.
 func TestScoreIsIndependentOfTheMemberView(t *testing.T) {
 	kind := "player"
-	target := tNodeState{Address: "10.0.0.7:5007", Kinds: []string{kind}}
-	other := tNodeState{Address: "10.0.0.1:5001", Kinds: []string{kind}}
-	third := tNodeState{Address: "10.0.0.2:5002", Kinds: []string{kind}}
+	target := nodeState{Address: "10.0.0.7:5007", Kinds: []string{kind}}
+	other := nodeState{Address: "10.0.0.1:5001", Kinds: []string{kind}}
+	third := nodeState{Address: "10.0.0.2:5002", Kinds: []string{kind}}
 
 	score := func(name, addr string) uint32 { return fmix32(fnv32aTwo(name, addr)) }
 	for _, name := range []string{"a", "player/1", "player/999999", "zzz"} {
 		want := score(name, target.Address)
-		for _, view := range [][]tNodeState{
+		for _, view := range [][]nodeState{
 			{target},
 			{target, other},
 			{other, target},
@@ -249,7 +249,7 @@ func TestScoreIsIndependentOfTheMemberView(t *testing.T) {
 			}
 			// and the selection over the view must agree with the max score in it
 			hash := newAddrHash()
-			owner := hash.CalcAddrByKind8Name(view, kind, name)
+			owner := hash.resolveAddress(view, kind, name)
 			var bestAddr string
 			var bestScore uint32
 			for _, n := range view {
@@ -277,9 +277,9 @@ func TestOwnershipIsEvenlySpread(t *testing.T) {
 		// keep it deterministic). The bound sits between.
 		maxDeviationPct = 3.0
 	)
-	nodes := make([]tNodeState, nodeCount)
+	nodes := make([]nodeState, nodeCount)
 	for i := range nodes {
-		nodes[i] = tNodeState{
+		nodes[i] = nodeState{
 			NodeId:  uint64(i + 1),
 			Address: "10.10.0." + strconv.Itoa(i) + ":" + strconv.Itoa(50000+i),
 			Kinds:   []string{"player"},
@@ -289,7 +289,7 @@ func TestOwnershipIsEvenlySpread(t *testing.T) {
 	hash := newAddrHash()
 	count := make(map[string]int, nodeCount)
 	for k := range keys {
-		count[hash.CalcAddrByKind8Name(nodes, "player", "player/"+strconv.Itoa(k))]++
+		count[hash.resolveAddress(nodes, "player", "player/"+strconv.Itoa(k))]++
 	}
 
 	mean := float64(keys) / float64(nodeCount)
@@ -330,18 +330,18 @@ func TestFmix32MatchesMurmur3(t *testing.T) {
 // is hosted nowhere". A member entry can carry one (parseWatch only drops unparseable JSON).
 func TestEmptyAddressIsNeverSelected(t *testing.T) {
 	h := newAddrHash()
-	nodes := []tNodeState{
+	nodes := []nodeState{
 		{NodeId: 1, Address: "", Kinds: []string{"player"}},
 		{NodeId: 2, Address: "10.0.0.2:5000", Kinds: []string{"player"}},
 	}
 	for i := range 2000 {
-		if got := h.CalcAddrByKind8Name(nodes, "player", strconv.Itoa(i)); got != "10.0.0.2:5000" {
+		if got := h.resolveAddress(nodes, "player", strconv.Itoa(i)); got != "10.0.0.2:5000" {
 			t.Fatalf("name=%d selected %q; an empty address is unroutable, and returning it "+
 				"reads to callers as \"kind hosted nowhere\"", i, got)
 		}
 	}
 	// and with ONLY an empty-address node there is genuinely no owner
-	if got := h.CalcAddrByKind8Name(nodes[:1], "player", "x"); got != "" {
+	if got := h.resolveAddress(nodes[:1], "player", "x"); got != "" {
 		t.Errorf("want no owner, got %q", got)
 	}
 }

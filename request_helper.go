@@ -1,43 +1,45 @@
 package grain
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
 
-	"github.com/chenxyzl/grain/message"
+	"github.com/chenxyzl/grain/internal/message"
 	"google.golang.org/protobuf/proto"
 )
 
-// NoReentryAsk sends req to target and blocks for a reply of type T WITHOUT releasing any actor
-// execution permission, so it must NOT be called from inside an actor handler — use the reentrant
-// BaseActor.Ask[T] there. This is the entry point for non-actor code: main, tests, http
-// handlers. A nil *message.ErrCode means success; otherwise match the cause with
-// errors.Is(err, message.CodeActorNotFound) or switch on message.CodeOf(err).
-func NoReentryAsk[T proto.Message](target ActorRef, req proto.Message) (T, *message.ErrCode) {
-	return askImpl[T](nil, target, req, nil)
+// Ask waits outside an actor handler. Cancellation stops waiting but cannot
+// recall a delivered message. Inside Receive use BaseActor.Ask to permit reentry.
+func Ask[T proto.Message](ctx context.Context, target ActorRef, req proto.Message) (T, error) {
+	return askImpl[T](ctx, nil, target, req, nil)
 }
 
 // askImpl pairs suspension with restoration before returning or unwinding into
 // user defers. Pending cleanup precedes resume, which can wait for another handler.
-func askImpl[T proto.Message](asker ActorRef, target ActorRef, req proto.Message, call *execution) (T, *message.ErrCode) {
+func askImpl[T proto.Message](ctx context.Context, asker ActorRef, target ActorRef, req proto.Message, call *execution) (T, error) {
 	var zero T
-	if target == nil {
-		return zero, message.WithErr(fmt.Sprintf("ask target is nil, sender:%v", asker))
+	if err := ctx.Err(); err != nil {
+		return zero, err
 	}
-	sys := target.GetSystem()
+	if target == nil {
+		return zero, fmt.Errorf("ask target is nil, sender:%v", asker)
+	}
+	sys := target.ownerSystem()
 	requestID := sys.nextSnId()
 	reply := sys.registerAsk(requestID)
 	if reply == nil {
-		return zero, errSystemStopping
+		return zero, ErrSystemStopping
 	}
 	if call != nil {
 		call.suspend()
 		defer call.resume()
 	}
-	defer sys.cancelAsk(requestID)
-	sys.getSender().tellWithSender(target, req, newReplyRef(requestID, sys.getAddr(), sys), requestID)
-	return awaitReply[T](reply, sys.getConfig().askTimeout)
+	defer sys.pending.cancelAsk(requestID)
+	sys.tellWithSender(target, req, newReplyRef(requestID, sys.addr, sys), requestID)
+	return awaitReply[T](ctx, reply, sys.config.askTimeout)
 }
 
 // askTimerPool reuses per-Ask timeout timers, avoiding the ~3 allocations time.NewTimer costs
@@ -51,8 +53,8 @@ var askTimerPool = sync.Pool{
 	},
 }
 
-// awaitReply blocks for a reply or the timeout, then decodes it into T. Nil ErrCode = success.
-func awaitReply[T proto.Message](ch chan proto.Message, timeout time.Duration) (T, *message.ErrCode) {
+// awaitReply blocks for a reply or the timeout, then decodes it into T. Nil error = success.
+func awaitReply[T proto.Message](ctx context.Context, ch chan proto.Message, timeout time.Duration) (T, error) {
 	var null T
 	timer := askTimerPool.Get().(*time.Timer)
 	timer.Reset(timeout)
@@ -69,18 +71,23 @@ func awaitReply[T proto.Message](ch chan proto.Message, timeout time.Duration) (
 		// reports an error rather than returning the ErrCode as a value.
 		switch msg := resp.(type) {
 		case *message.Poison:
-			return null, message.WithErr("ask reply poisoned")
+			return null, errors.New("ask reply poisoned")
 		case *message.ErrCode:
-			return null, msg
+			if msg == nil {
+				return null, errors.New("nil error reply")
+			}
+			return null, decodeReplyError(msg)
 		case T:
 			return msg, nil
 		case error:
-			return null, message.WithErr(msg.Error())
+			return null, errors.New(msg.Error())
 		default:
-			return null, message.WithErr(fmt.Sprintf("msg type err, need:%v, now:%v",
-				proto.MessageName(null), proto.MessageName(msg)))
+			return null, fmt.Errorf("msg type err, need:%v, now:%v",
+				proto.MessageName(null), proto.MessageName(msg))
 		}
 	case <-timer.C:
-		return null, message.WithErr("ask reply timeout")
+		return null, ErrAskTimeout
+	case <-ctx.Done():
+		return null, ctx.Err()
 	}
 }

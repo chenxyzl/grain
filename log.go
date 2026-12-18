@@ -11,7 +11,7 @@ import (
 
 // NewLogger builds the framework's standard logger — a rotating file (lumberjack) tee'd to
 // stdout, text format, source trimmed to the base filename — WITHOUT touching any global.
-// Pair it with WithConfigLogger to avoid InitLog's ordering rule entirely.
+// Pass the result to WithLogger to configure one system.
 func NewLogger(name string, level slog.Level) *slog.Logger {
 	const maxSize = 100
 	r := &lumberjack.Logger{
@@ -34,15 +34,4 @@ func NewLogger(name string, level slog.Level) *slog.Logger {
 			}
 			return a
 		}}))
-}
-
-// InitLog installs NewLogger(name, level) as the process-wide slog default, so it also affects
-// every other slog user in the process, dependencies included.
-//
-// ⚠️ ORDER MATTERS: it must be called BEFORE system.Start(), which is where the system reads
-// the global to build its own logger. Called after, the system and every actor keep logging
-// through the default that was in place at Start() — easy to miss, because the caller's own
-// slog lines do switch over. WithConfigLogger avoids both problems.
-func InitLog(name string, level slog.Level) {
-	slog.SetDefault(NewLogger(name, level))
 }

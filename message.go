@@ -1,37 +1,63 @@
 package grain
 
 import (
-	"github.com/chenxyzl/grain/message"
+	"errors"
+
+	"github.com/chenxyzl/grain/internal/message"
 )
 
-// Shared, preallocated framework messages: 1.0ns/0B to reuse one versus 36ns/64B to build it,
-// and the framework needs them constantly.
-//
-// ⚠️ NONE of them may be mutated. *message.ErrCode is a generated struct with EXPORTED Code and
-// Des fields, and both error values escape into user code — errActorNotFound comes back out of
-// Ask, errAskNotRunning is returned by it. So one caller doing `err.Des = ctx + err.Des`
-// permanently changes what every later Ask in the process observes, and races with concurrent
-// readers. Go's own sentinels share safely only because their types are immutable (io.EOF's
-// field is unexported); this one is not. Need context? Build your own from err.Code / err.Des.
 var (
-	errAskInvalidContext = message.WithErrCode(message.CodeAskInvalidContext, "ask requires the owning actor handler goroutine")
-	errSystemStopping    = message.WithErrCode(message.CodeSystemStopping, "actor system is stopping")
-	// the `msg` prefix keeps `poison` from reading like iProcess.poison(), which stops a
-	// process without going through the mailbox at all: control signal versus message.
+	ErrActorNotFound     = errors.New("grain: actor not found")
+	ErrAskInvalidContext = errors.New("grain: ask requires the owning actor handler goroutine")
+	ErrAskNotRunning     = errors.New("grain: ask requires a running actor")
+	ErrAskTimeout        = errors.New("grain: ask reply timeout")
+	ErrSystemStopping    = errors.New("grain: system is stopping")
+)
+
+// The wire protocol only preserves known framework identities and error text.
+var replyCodes = [...]struct {
+	cause error
+	code  message.Code
+}{
+	{ErrActorNotFound, message.CodeActorNotFound},
+	{ErrAskInvalidContext, message.CodeAskInvalidContext},
+	{ErrAskNotRunning, message.CodeAskNotRunning},
+	{ErrAskTimeout, message.CodeAskTimeout},
+	{ErrSystemStopping, message.CodeSystemStopping},
+}
+
+func encodeReplyError(err error) *message.ErrCode {
+	for _, entry := range replyCodes {
+		if errors.Is(err, entry.cause) {
+			return message.WithErrCode(entry.code, err.Error())
+		}
+	}
+	return message.WithErr(err.Error())
+}
+
+func decodeReplyError(msg *message.ErrCode) error {
+	for _, entry := range replyCodes {
+		if int32(entry.code) == msg.Code {
+			if msg.Des == "" || msg.Des == entry.cause.Error() {
+				return entry.cause
+			}
+			return replyError{msg.Des, entry.cause}
+		}
+	}
+	return errors.New(msg.Error())
+}
+
+// replyError preserves the transmitted description and supports errors.Is without
+// exposing a mutable protobuf object or appending a code on every forward.
+type replyError struct {
+	description string
+	cause       error
+}
+
+func (e replyError) Error() string { return e.description }
+func (e replyError) Unwrap() error { return e.cause }
+
+var (
 	msgInitialize = &message.Initialize{}
 	msgPoison     = &message.Poison{}
-
-	// errActorNotFound is replied to an Ask whose target actor does not exist.
-	errActorNotFound = message.WithErrCode(message.CodeActorNotFound, "actor not found")
-
-	// errKindNotInCluster is replied to an Ask for a cluster kind no node hosts. Same code as
-	// errActorNotFound — to the caller it is the same "target does not exist", so errors.Is on
-	// CodeActorNotFound matches either — but a distinct Des: a missing WithConfigKind and a
-	// merely-unactivated grain need different fixes.
-	errKindNotInCluster = message.WithErrCode(message.CodeActorNotFound,
-		"actor kind is not hosted by any node in the cluster")
-
-	// errAskNotRunning distinguishes a lifecycle hook from a normal handler.
-	errAskNotRunning = message.WithErrCode(message.CodeAskNotRunning,
-		"ask is only allowed from a normal handler, not Started() or PreStop(); tell self a message to defer startup work")
 )

@@ -17,17 +17,23 @@ const (
 	CodeAskInvalidContext Code = -4
 	// CodeSystemStopping: the system no longer accepts new Ask requests.
 	CodeSystemStopping Code = -5
+	CodeAskTimeout     Code = -6
 )
 
-// Error makes a Code an error value in its own right, so it can be an errors.Is target:
-//
-//	if errors.Is(err, message.CodeActorNotFound) { ... }
-//
-// Exported *ErrCode sentinels are deliberately not offered instead: ErrCode is generated with
-// EXPORTED Code and Des fields, so `err.Des = ctx + err.Des` corrupts one process-wide (see
-// grain/message.go); an immutable int32 has nothing to corrupt, the same reason syscall.Errno
-// is a value type. The text has no description — a real failure's Des comes from its *ErrCode.
+// Error provides a stable description for a framework code.
 func (c Code) Error() string {
+	switch c {
+	case CodeActorNotFound:
+		return "actor not found"
+	case CodeAskNotRunning:
+		return "ask requires a running actor"
+	case CodeAskInvalidContext:
+		return "ask requires the owning actor handler goroutine"
+	case CodeSystemStopping:
+		return "actor system is stopping"
+	case CodeAskTimeout:
+		return "ask reply timeout"
+	}
 	return "ErrCode, code:" + strconv.Itoa(int(c))
 }
 

@@ -7,11 +7,11 @@ import (
 type actorIdWrapper struct {
 	cacheParse
 	fullPath   string
-	system     ISystem
+	system     *System
 	ownerRoute actorRouteCache
 }
 
-func newDirectActorRef(kind string, name string, addr string, system ISystem) ActorRef {
+func newDirectActorRef(kind string, name string, addr string, system *System) ActorRef {
 	ret := &actorIdWrapper{
 		fullPath: defaultActDirect + "/" + kind + "/" + name + "@" + addr,
 		system:   system,
@@ -20,7 +20,7 @@ func newDirectActorRef(kind string, name string, addr string, system ISystem) Ac
 	return ret
 }
 
-func newClusterActorRef(kind string, name string, system ISystem) ActorRef {
+func newClusterActorRef(kind string, name string, system *System) ActorRef {
 	ret := &actorIdWrapper{
 		fullPath: defaultActCluster + "/" + kind + "/" + name,
 		system:   system,
@@ -29,7 +29,7 @@ func newClusterActorRef(kind string, name string, system ISystem) ActorRef {
 	return ret
 }
 
-func newActorRefFromAID(aid string, system ISystem) ActorRef {
+func newActorRefFromAID(aid string, system *System) ActorRef {
 	ret := &actorIdWrapper{
 		fullPath: aid,
 		system:   system,
@@ -48,20 +48,20 @@ func (x *actorIdWrapper) parseCache() {
 	}
 }
 
-func (x *actorIdWrapper) GetId() string { return x.fullPath }
+func (x *actorIdWrapper) ID() string { return x.fullPath }
 
 func (x *actorIdWrapper) String() string { return x.fullPath }
 
-func (x *actorIdWrapper) isDirect() bool { return x.GetType() == defaultActDirect }
+func (x *actorIdWrapper) isDirect() bool { return x.d8c == defaultActDirect }
 
-func (x *actorIdWrapper) isCluster() bool { return x.GetType() == defaultActCluster }
+func (x *actorIdWrapper) isCluster() bool { return x.d8c == defaultActCluster }
 
-func (x *actorIdWrapper) isAsk() bool { return x.GetKind() == defaultReplyKind }
+func (x *actorIdWrapper) isAsk() bool { return x.Kind() == defaultReplyKind }
 
 // askSnId parses the correlation id out of a reply ref's name. Only meaningful on the remote
 // inbound path; local asks use replyRef, which carries the snId directly.
 func (x *actorIdWrapper) askSnId() uint64 {
-	n, _ := strconv.ParseUint(x.GetName(), 10, 64)
+	n, _ := strconv.ParseUint(x.Name(), 10, 64)
 	return n
 }
 

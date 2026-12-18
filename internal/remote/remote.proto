@@ -1,6 +1,6 @@
 syntax = "proto3";
 package remote;
-option go_package = "github.com/chenxyzl/grain/remote";
+option go_package = "github.com/chenxyzl/grain/internal/remote";
 
 message Envelope {
 //    enum MsgType {

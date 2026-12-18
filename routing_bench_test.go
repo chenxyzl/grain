@@ -3,7 +3,7 @@ package grain
 import (
 	"testing"
 
-	"github.com/chenxyzl/grain/message"
+	"github.com/chenxyzl/grain/internal/message"
 )
 
 // Isolate routing to an already registered peer stream, excluding serialization,
@@ -13,11 +13,11 @@ type benchmarkStreamSink struct {
 	last Context
 }
 
-func (p *benchmarkStreamSink) self() ActorRef   { return p.ref }
-func (*benchmarkStreamSink) opts() *tOpts       { return nil }
-func (*benchmarkStreamSink) init()              {}
-func (*benchmarkStreamSink) poison()            {}
-func (p *benchmarkStreamSink) send(ctx Context) { p.last = ctx }
+func (p *benchmarkStreamSink) self() ActorRef    { return p.ref }
+func (*benchmarkStreamSink) opts() *actorOptions { return nil }
+func (*benchmarkStreamSink) init()               {}
+func (*benchmarkStreamSink) poison()             {}
+func (p *benchmarkStreamSink) send(ctx Context)  { p.last = ctx }
 
 func BenchmarkStreamRouting(b *testing.B) {
 	for _, cached := range []bool{false, true} {
@@ -29,7 +29,7 @@ func BenchmarkStreamRouting(b *testing.B) {
 			sys := newTestSystemTB(b)
 			peer := "127.0.0.1:34567"
 			stream := newDirectActorRef(defaultWriteStreamKind, peer, sys.addr, sys)
-			sys.registry.processes.Set(stream.GetId(), &benchmarkStreamSink{ref: stream})
+			sys.registry.processes.Set(stream.ID(), &benchmarkStreamSink{ref: stream})
 			target := newDirectActorRef("player", "123456789", peer, sys)
 			msg := &message.Subscribe{}
 			sys.routing.resolve(sys, target) // exclude cache population from steady-state timing
@@ -40,7 +40,7 @@ func BenchmarkStreamRouting(b *testing.B) {
 					sys.sendToRemote(sys.routing.resolve(sys, target), target, msg, nil, 1)
 				} else {
 					ref := newDirectActorRef(defaultWriteStreamKind, peer, sys.addr, sys)
-					sys.registry.lookup(ref.GetId()).send(newContext(target, nil, msg, 1, sys))
+					sys.registry.lookup(ref.ID()).send(newContext(target, nil, msg, 1, sys))
 				}
 			}
 		})
@@ -52,7 +52,7 @@ func BenchmarkRoutingResolver(b *testing.B) {
 	for _, kind := range []string{"direct", "cluster"} {
 		b.Run(kind, func(b *testing.B) {
 			sys := newTestSystemTB(b)
-			sys.clusterProvider = &fakeProvider{nodes: []tNodeState{{NodeId: 1, Address: "peer:9000", Kinds: []string{"player"}}}}
+			sys.clusterProvider = &fakeProvider{nodes: []nodeState{{NodeId: 1, Address: "peer:9000", Kinds: []string{"player"}}}}
 			var target ActorRef
 			if kind == "direct" {
 				target = newDirectActorRef("player", "one", "peer:9000", sys)
@@ -70,3 +70,5 @@ func BenchmarkRoutingResolver(b *testing.B) {
 		})
 	}
 }
+
+func (*benchmarkStreamSink) interruptDrain() {}

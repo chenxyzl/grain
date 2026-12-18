@@ -46,16 +46,16 @@ func (s stalledTxn) Commit() (*clientv3.TxnResponse, error) { return nil, s.s.wa
 func TestEtcdRequestsHaveDeadlines(t *testing.T) {
 	client := clientv3.NewCtxClient(context.Background())
 	client.KV = stalledKV{t: t}
-	p := &providerEtcd{client: client, logger: discardLogger(), config: newConfig("test", "1", nil, WithConfigEtcdRequestTimeout(time.Millisecond))}
+	p := &providerEtcd{client: client, leaseId: 1, logger: discardLogger(), config: newConfig("test", "1", nil, WithEtcdRequestTimeout(time.Millisecond))}
 	calls := map[string]func() error{
 		"register event":   func() error { return p.registerEventStream("key", "value") },
 		"unregister event": func() error { return p.unregisterEventStream("key") },
-		"event snapshot":   func() error { return p.watchEventStream("key", nil) },
+		"event snapshot":   func() error { _, err := p.watchEventStream(t.Context(), "key", nil); return err },
 		"member snapshot":  func() error { _, err := p.loadMembers(); return err },
-		"get ext":          func() error { _, err := p.GetNodeExtData("key"); return err },
-		"put ext":          func() error { return p.SetNodeExtData("key", "value") },
-		"delete ext":       func() error { return p.RemoveNodeExtData("key") },
-		"ext snapshot":     func() error { return p.WatchNodeExtData("key", nil) },
+		"get ext":          func() error { _, err := p.nodeExtData("key"); return err },
+		"put ext":          func() error { return p.setNodeExtData("key", "value") },
+		"delete ext":       func() error { return p.removeNodeExtData("key") },
+		"ext snapshot":     func() error { return p.watchNodeExtData(t.Context(), "key", nil) },
 	}
 	for name, call := range calls {
 		t.Run(name, func(t *testing.T) {
@@ -64,7 +64,11 @@ func TestEtcdRequestsHaveDeadlines(t *testing.T) {
 			}
 		})
 	}
-	if p.setTxn("key", "value") || p.removeTxn("key", "value") {
+	ok, err := p.setTxn("key", "value")
+	if ok || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal(err)
+	}
+	if ok, err = p.removeTxn("key", "value"); ok || !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatal("timed-out transaction succeeded")
 	}
 }

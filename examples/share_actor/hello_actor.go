@@ -1,8 +1,9 @@
 package share_actor
 
 import (
-	"examples/testpb"
 	"fmt"
+
+	"examples/testpb"
 
 	"github.com/chenxyzl/grain"
 	"google.golang.org/protobuf/proto"
@@ -16,7 +17,7 @@ func (x *HelloActor) Receive(context grain.Context) {
 	switch msg := context.Message().(type) {
 	case *testpb.HelloAsk: //ask-reply
 		x.Logger().Info("recv ask", "message", context.Message())
-		context.Reply(&testpb.HelloReply{Name: "reply hello to " + context.Sender().GetName()})
+		context.Reply(&testpb.HelloReply{Name: "reply hello to " + context.Sender().Name()})
 	case *testpb.Hello: //tell
 		x.Logger().Info("recv tell", "message", context.Message())
 	default:

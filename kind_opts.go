@@ -10,7 +10,7 @@ const (
 	// defaultMailboxInitSize is the starting mailbox capacity; the mailbox doubles on demand up
 	// to defaultMailboxMaxSize, so this is a floor, not a limit. Deliberately small: local Tell
 	// throughput is identical from 1 to 512 slots (the ring just grows, steady-state depth is
-	// 0-1), while 128 slots cost 2304 bytes eagerly zeroed per actor. Use WithOptsMailboxSize to
+	// 0-1), while 128 slots cost 2304 bytes eagerly zeroed per actor. Use WithMailboxSize to
 	// pre-reserve for a kind known to burst.
 	defaultMailboxInitSize = 8
 	// defaultMailboxMaxSize is the hard ceiling; once reached, further messages
@@ -26,53 +26,66 @@ const (
 // what makes "delete only the lock I hold" true. A value that is not per-node degenerates that
 // into an unconditional delete, letting the loser free the winner's lock and the grain run twice.
 var (
-	defaultRegisterToCluster = func(clusterProvider iProvider, config *config, ref ActorRef) error {
+	defaultRegisterToCluster = func(clusterProvider activationRegistry, config *config, ref ActorRef) error {
 		//register to cluster
-		if slices.Contains(config.state.Kinds, ref.GetKind()) {
+		if slices.Contains(config.state.Kinds, ref.Kind()) {
 			// defaultRegisterTimes attempts with 0/100/200ms backoff. The sleep sits BETWEEN
 			// attempts only, so a doomed run does not burn a final wait with Started() blocked.
 			for i := range defaultRegisterTimes {
 				if i > 0 {
 					time.Sleep(time.Millisecond * 100 * (1 << (i - 1)))
 				}
-				if clusterProvider.setTxn(config.getActorRegisterName(ref), config.state.Address) {
+				ok, err := clusterProvider.setTxn(config.getActorRegisterName(ref), config.state.Address)
+				if err != nil {
+					if i+1 == defaultRegisterTimes {
+						return fmt.Errorf("register %s: %w", ref.ID(), err)
+					}
+					continue
+				}
+				if ok {
 					return nil
 				}
 			}
-			return fmt.Errorf("failed register cluster actor to clusterProvider, ref:%v", ref.GetId())
+			return fmt.Errorf("failed register cluster actor to clusterProvider, ref:%v", ref.ID())
 		}
 		return nil
 	}
-	defaultUnregisterFromCluster = func(clusterProvider iProvider, config *config, ref ActorRef) error {
+	defaultUnregisterFromCluster = func(clusterProvider activationRegistry, config *config, ref ActorRef) error {
 		//unRegister from cluster
-		if slices.Contains(config.state.Kinds, ref.GetKind()) {
+		if slices.Contains(config.state.Kinds, ref.Kind()) {
 			// Reported, not swallowed: a failed de-registration leaves a stale routing entry
 			// pointing at an actor that no longer exists, so peers keep sending to it.
-			if !clusterProvider.removeTxn(config.getActorRegisterName(ref), config.state.Address) {
-				return fmt.Errorf("failed unregister cluster actor from clusterProvider, ref:%v", ref.GetId())
+			ok, err := clusterProvider.removeTxn(config.getActorRegisterName(ref), config.state.Address)
+			if err != nil {
+				return fmt.Errorf("unregister %s: %w", ref.ID(), err)
+			}
+			if !ok {
+				return fmt.Errorf("failed unregister cluster actor from clusterProvider, ref:%v", ref.ID())
 			}
 		}
 		return nil
 	}
 )
 
-type KindOptFunc func(*tOpts)
+type ActorOption func(*actorOptions)
 
-type tOpts struct {
+type actorOptions struct {
+	kindErr           error
+	invalidOption     bool
 	producer          Producer
 	mailboxInitSize   int
 	mailboxMaxSize    int
 	kind              string
 	poisonFirstOnQuit bool
-	_self             ActorRef
+	selfRef           ActorRef
 
-	registerToCluster     func(clusterProvider iProvider, config *config, ref ActorRef) error
-	unRegisterFromCluster func(clusterProvider iProvider, config *config, ref ActorRef) error
+	registerToCluster     func(clusterProvider activationRegistry, config *config, ref ActorRef) error
+	unRegisterFromCluster func(clusterProvider activationRegistry, config *config, ref ActorRef) error
 }
 
 // newOpts ...
-func newOpts(p Producer, opts ...KindOptFunc) tOpts {
-	ret := tOpts{
+func newOpts(p Producer, opts ...ActorOption) actorOptions {
+	ret := actorOptions{
 		producer:              p,
 		mailboxInitSize:       defaultMailboxInitSize,
 		mailboxMaxSize:        defaultMailboxMaxSize,
@@ -82,14 +95,27 @@ func newOpts(p Producer, opts ...KindOptFunc) tOpts {
 		unRegisterFromCluster: defaultUnregisterFromCluster,
 	}
 	for _, opt := range opts {
+		if opt == nil {
+			ret.invalidOption = true
+			continue
+		}
 		opt(&ret)
 	}
-	// clamp: init >= 1, max >= init
-	if ret.mailboxInitSize < 1 {
-		ret.mailboxInitSize = 1
-	}
-	if ret.mailboxMaxSize < ret.mailboxInitSize {
-		ret.mailboxMaxSize = ret.mailboxInitSize
-	}
 	return ret
+}
+
+func (o actorOptions) validate() error {
+	if o.kindErr != nil {
+		return o.kindErr
+	}
+	if o.invalidOption {
+		return fmt.Errorf("grain: nil actor option")
+	}
+	if o.producer == nil {
+		return fmt.Errorf("grain: nil actor producer")
+	}
+	if o.mailboxInitSize < 1 || o.mailboxMaxSize < o.mailboxInitSize {
+		return fmt.Errorf("grain: expected 1 <= initial mailbox size <= maximum, got %d and %d", o.mailboxInitSize, o.mailboxMaxSize)
+	}
+	return nil
 }

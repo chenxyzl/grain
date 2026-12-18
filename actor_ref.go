@@ -5,12 +5,13 @@ import (
 )
 
 type ActorRef interface {
-	// GetSystem returns the owning system, plus the unexported iSystem hooks internal to grain.
-	GetSystem() ISystem
-	GetId() string
-	GetKind() string
-	GetName() string
-	GetDirectAddr() string
+	ID() string
+	Kind() string
+	Name() string
+	Tell(msg proto.Message)
+
+	ownerSystem() *System
+	directAddress() string
 
 	isDirect() bool
 	isCluster() bool
@@ -19,6 +20,4 @@ type ActorRef interface {
 	askSnId() uint64
 
 	routeCache() *actorRouteCache
-
-	Tell(msg proto.Message)
 }
