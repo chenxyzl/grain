@@ -37,9 +37,6 @@ type system struct {
 	_     [56]byte
 	// addr caches rpcService.Addr(); immutable once grpc is listening, so getAddr() is a read.
 	addr string
-	// draining is set when shutdown begins: grpc stops only AFTER actors drain, so inbound
-	// envelopes must not activate new grains nobody poisons (their PreStop never runs).
-	draining atomic.Bool
 	// pending holds in-flight Ask reply channels keyed by msg snId, so a reply needs no actor.
 	pending                   safemap.ConcurrentMap[uint64, chan proto.Message]
 	pendingRegistrationMu     sync.RWMutex
@@ -100,6 +97,9 @@ func (x *system) Logger() *slog.Logger {
 	return slog.Default()
 }
 
+// ErrSystemStopping is returned when shutdown has closed actor creation.
+const ErrSystemStopping = message.CodeSystemStopping
+
 // ErrNameExists is returned by SpawnNamed when the name is taken on this node (use errors.Is).
 var ErrNameExists = errors.New("grain: actor name already exists")
 
@@ -108,21 +108,25 @@ func (x *system) Spawn(p Producer, opts ...KindOptFunc) ActorRef {
 	// FormatUint, not Itoa(int(...)): the int conversion truncates on a 32-bit build.
 	ref, err := x.SpawnNamed(p, strconv.FormatUint(uuid.Generate(), 10), opts...)
 	if err != nil {
-		// a generated-uuid collision is a broken framework invariant, not a caller mistake
-		panic("grain: Spawn hit a name collision on a generated id, this is a bug: " + err.Error())
+		// Spawn has no error return; use SpawnNamed when shutdown refusal must be handled.
+		panic("grain: Spawn failed: " + err.Error())
 	}
 	return ref
 }
 
 // SpawnNamed creates an actor under an explicit name, unique per node. Returns ErrNameExists
 // if it is taken: a respawn after a crash, or a race, is recoverable and must not kill the
-// process. Returns ErrInvalidName if the name contains an actor-id separator ('/' or '@').
+// process. Returns ErrSystemStopping once actor creation closes during shutdown.
+// Returns ErrInvalidName if the name contains an actor-id separator ('/' or '@').
 func (x *system) SpawnNamed(p Producer, name string, opts ...KindOptFunc) (ActorRef, error) {
 	if err := ValidateActorName(name); err != nil {
 		return nil, err
 	}
 	opts = append(opts, withOptsDirectSelf(name, x.getAddr(), x))
 	options := newOpts(p, opts...)
+	if err := validateKindName(options.kind); err != nil {
+		return nil, err
+	}
 	proc, err := spawnNewProcessor(x, options)
 	if err != nil {
 		return nil, err
@@ -244,6 +248,13 @@ func (x *system) sendToRemote(route resolvedRoute, target ActorRef, msg proto.Me
 		}, WithOptsKindName(writeStreamActorRef.GetKind()), WithOptsPoisonFirstOnQuit(false), withOptsDirectSelf(writeStreamActorRef.GetName(), x.getAddr(), x))
 		proc = getOrSpawnProcessor(x, opts)
 	}
+	if proc == nil {
+		if sender != nil && sender.isAsk() {
+			sender.Tell(errSystemStopping)
+		}
+		x.emitDeadLetter(DeadLetter{Target: target, Sender: sender, Message: msg, MsgSnId: msgSnId, Reason: DeadLetterReasonStopped})
+		return
+	}
 	proc.send(newContext(target, sender, msg, msgSnId, x))
 }
 
@@ -289,3 +300,5 @@ func (x *system) cancelAsk(snId uint64) {
 }
 
 func (x *system) getProcessorCreator() *processorCreator { return &x.processorCreation }
+
+func (x *system) isDraining() bool { return x.registry.closed.Load() }

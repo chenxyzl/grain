@@ -27,7 +27,7 @@ func (x *system) ensureClusterKindActorExist(ref ActorRef) bool {
 		return false
 	}
 	// never activate once shutdown began: nothing would poison it, so PreStop never runs
-	if x.draining.Load() {
+	if x.isDraining() {
 		x.Logger().Warn("ignore ensure, system is draining", "actor", ref)
 		return false
 	}
@@ -41,6 +41,5 @@ func (x *system) ensureClusterKindActorExist(ref ActorRef) bool {
 	}
 	//idempotent spawn: concurrent callers must not hit a duplicate-id panic
 	opts := newOpts(kind.producer, append(kind.opts, withOptsClusterSelf(ref))...)
-	getOrSpawnProcessor(x, opts)
-	return true
+	return getOrSpawnProcessor(x, opts) != nil
 }

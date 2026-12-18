@@ -1,10 +1,17 @@
 package grain
 
-import "github.com/chenxyzl/grain/al/safemap"
+import (
+	"sync"
+	"sync/atomic"
+
+	"github.com/chenxyzl/grain/al/safemap"
+)
 
 // registry owns only the actor ID index. Creation and startup belong to the spawner.
 type registry struct {
-	processes safemap.ConcurrentMap[string, iProcess]
+	registrationMu sync.RWMutex
+	closed         atomic.Bool
+	processes      safemap.ConcurrentMap[string, iProcess]
 }
 
 func newRegistry() *registry { return &registry{processes: safemap.NewStringC[iProcess]()} }
@@ -14,9 +21,22 @@ func (r *registry) lookup(id string) iProcess {
 	return proc
 }
 
-// register atomically publishes proc or returns the existing instance. It never
+// closeRegistration waits for in-flight insertions before shutdown takes its snapshot.
+func (r *registry) closeRegistration() {
+	r.registrationMu.Lock()
+	r.closed.Store(true)
+	r.registrationMu.Unlock()
+}
+
+// register returns (nil, false) after closeRegistration.
+// Otherwise it atomically publishes proc or returns the existing instance. It never
 // constructs or starts a processor; only the inserting caller may start it.
 func (r *registry) register(id string, proc iProcess) (actual iProcess, inserted bool) {
+	r.registrationMu.RLock()
+	defer r.registrationMu.RUnlock()
+	if r.closed.Load() {
+		return nil, false
+	}
 	actual, existed := r.processes.SetIfNotExist(id, proc)
 	if existed {
 		return actual, false

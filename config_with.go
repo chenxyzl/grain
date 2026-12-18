@@ -10,6 +10,9 @@ import (
 
 func WithConfigAskTimeout(d time.Duration) ConfigOptFunc {
 	return func(config *config) {
+		if d <= 0 {
+			panic("grain: WithConfigAskTimeout requires a positive duration")
+		}
 		config.askTimeout = d
 	}
 }
@@ -127,5 +130,16 @@ func WithConfigLogger(l *slog.Logger) ConfigOptFunc {
 func WithConfigDeadLetter(h DeadLetterHandler) ConfigOptFunc {
 	return func(config *config) {
 		config.deadLetterHandler = h
+	}
+}
+
+// WithConfigEtcdRequestTimeout bounds each ordinary etcd RPC (default 3s).
+// Long-lived watches and keepalive use the client lifetime instead.
+func WithConfigEtcdRequestTimeout(d time.Duration) ConfigOptFunc {
+	return func(config *config) {
+		if d <= 0 {
+			panic("grain: WithConfigEtcdRequestTimeout requires a positive duration")
+		}
+		config.etcdRequestTimeout = d
 	}
 }

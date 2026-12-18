@@ -47,6 +47,10 @@ func TestConfigRejectsDegenerateValues(t *testing.T) {
 		opt  ConfigOptFunc
 		want string
 	}{
+		{"zero ask timeout", WithConfigAskTimeout(0), "WithConfigAskTimeout"},
+		{"negative ask timeout", WithConfigAskTimeout(-time.Second), "WithConfigAskTimeout"},
+		{"zero request timeout", WithConfigEtcdRequestTimeout(0), "WithConfigEtcdRequestTimeout"},
+		{"negative request timeout", WithConfigEtcdRequestTimeout(-time.Second), "WithConfigEtcdRequestTimeout"},
 		{"zero dial timeout", WithConfigEtcdDialTimeout(0), "WithConfigEtcdDialTimeout"},
 		{"negative dial timeout", WithConfigEtcdDialTimeout(-time.Second), "WithConfigEtcdDialTimeout"},
 		{"zero lease ttl", WithConfigEtcdLeaseTTLSecond(0), "WithConfigEtcdLeaseTTLSecond"},

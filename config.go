@@ -20,7 +20,8 @@ const (
 	//exceeding it is expensive, because the node then declines to revoke its etcd lease.
 	defaultStopWaitTimeSecond = 10
 	//defaultEtcdDialTimeout bounds the initial clientv3 connect and the lease Revoke on shutdown.
-	defaultEtcdDialTimeout = time.Second * 10
+	defaultEtcdDialTimeout    = time.Second * 10
+	defaultEtcdRequestTimeout = time.Second * 3
 	//defaultEtcdLeaseTTLSecond: TTL of the lease this node's member key and every event-stream
 	//subscription hang off — how long peers may route to a dead node. Whole seconds, as Grant takes.
 	defaultEtcdLeaseTTLSecond = 10
@@ -55,6 +56,7 @@ type config struct {
 	askTimeout         time.Duration
 	stopWaitTimeSecond int
 	etcdDialTimeout    time.Duration
+	etcdRequestTimeout time.Duration
 	etcdLeaseTTLSecond int64
 	grpcListenAddr     string
 	dialOptions        []grpc.DialOption
@@ -74,6 +76,7 @@ func newConfig(clusterName string, version string, clusterUrls []string, opts ..
 		askTimeout:         defaultAskTimeout,
 		stopWaitTimeSecond: defaultStopWaitTimeSecond,
 		etcdDialTimeout:    defaultEtcdDialTimeout,
+		etcdRequestTimeout: defaultEtcdRequestTimeout,
 		etcdLeaseTTLSecond: defaultEtcdLeaseTTLSecond,
 		grpcListenAddr:     defaultGrpcListenAddr,
 		kinds:              make(map[string]tKind),

@@ -55,8 +55,14 @@ func spawnNewProcessor(system ISystem, opts tOpts) (iProcess, error) {
 	if registry.lookup(id) != nil {
 		return nil, fmt.Errorf("%w: %s", ErrNameExists, id)
 	}
+	if system.isDraining() {
+		return nil, ErrSystemStopping
+	}
 	proc := buildProcessor(system, opts)
-	if _, inserted := registry.register(id, proc); !inserted {
+	if actual, inserted := registry.register(id, proc); !inserted {
+		if actual == nil {
+			return nil, ErrSystemStopping
+		}
 		return nil, fmt.Errorf("%w: %s", ErrNameExists, id)
 	}
 	proc.init()
@@ -76,6 +82,9 @@ func getOrSpawnProcessor(system ISystem, opts tOpts) iProcess {
 	defer creator.unlock(id, slot)
 	if proc := registry.lookup(id); proc != nil {
 		return proc
+	}
+	if system.isDraining() {
+		return nil
 	}
 	proc := buildProcessor(system, opts)
 	actual, inserted := registry.register(id, proc)

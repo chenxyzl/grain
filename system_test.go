@@ -53,7 +53,6 @@ func TestSystemHotFieldsAreOnSeparateCacheLines(t *testing.T) {
 	}{
 		{"addr", unsafe.Offsetof(s.addr), unsafe.Sizeof(s.addr)},
 		{"logger", unsafe.Offsetof(s.logger), unsafe.Sizeof(s.logger)},
-		{"draining", unsafe.Offsetof(s.draining), unsafe.Sizeof(s.draining)},
 		{"pending", unsafe.Offsetof(s.pending), unsafe.Sizeof(s.pending)},
 	} {
 		// a field spans lines [off/64, (off+size-1)/64]; askId must be in none of them

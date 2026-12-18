@@ -61,27 +61,33 @@ type nodesSnapshot struct {
 
 // registerEventStream puts path=val bound to this node's lease, so the entry dies with the node.
 func (x *providerEtcd) registerEventStream(path string, val string) error {
-	_, err := x.client.Put(context.Background(), path, val, clientv3.WithLease(x.leaseId))
+	ctx, cancel := x.requestContext()
+	defer cancel()
+	_, err := x.client.Put(ctx, path, val, clientv3.WithLease(x.leaseId))
 	return err
 }
 
 // unregisterEventStream deletes the subscription entry at path.
 func (x *providerEtcd) unregisterEventStream(path string) error {
-	_, err := x.client.Delete(context.Background(), path)
+	ctx, cancel := x.requestContext()
+	defer cancel()
+	_, err := x.client.Delete(ctx, path)
 	return err
 }
 
 // watchEventStream replays the current entries under prefix as watchPut, then watches from that
 // snapshot's rev+1, mapping mvccpb types to the neutral watchOp so eventStream stays etcd-free.
 func (x *providerEtcd) watchEventStream(prefix string, f func(op watchOp, key string, val []byte)) error {
-	rsp, err := x.client.Get(context.Background(), prefix, clientv3.WithPrefix())
+	ctx, cancel := x.requestContext()
+	defer cancel()
+	rsp, err := x.client.Get(ctx, prefix, clientv3.WithPrefix())
 	if err != nil {
 		return errors.Join(err, errors.New("first load eventStream err"))
 	}
 	for _, kv := range rsp.Kvs {
 		f(watchPut, string(kv.Key), kv.Value)
 	}
-	wch := x.client.Watch(context.Background(), prefix, clientv3.WithPrefix(), clientv3.WithRev(rsp.Header.Revision+1))
+	wch := x.client.Watch(x.client.Ctx(), prefix, clientv3.WithPrefix(), clientv3.WithRev(rsp.Header.Revision+1))
 	go func() {
 		for v := range wch {
 			// terminal for this watch, and `stopping`-guarded: our own teardown looks identical
@@ -139,7 +145,9 @@ func (x *providerEtcd) start(systemLife iSystemLife, clusterMemberChangedListene
 			x.releaseEtcd(true)
 		}
 	}()
-	leaseResp, err := etcdClient.Grant(context.Background(), x.config.etcdLeaseTTLSecond)
+	grantCtx, grantCancel := x.requestContext()
+	leaseResp, err := etcdClient.Grant(grantCtx, x.config.etcdLeaseTTLSecond)
+	grantCancel()
 	if err != nil {
 		return err
 	}
@@ -275,7 +283,9 @@ func (x *providerEtcd) freeNodeIds() []uint64 {
 // an etcd failure, which the caller cannot tell apart — hence logging the etcd error HERE, or a
 // brief outage during register() looks exactly like "every node id is in use".
 func (x *providerEtcd) setTxn(key string, val string) bool {
-	tx := x.client.Txn(context.Background())
+	ctx, cancel := x.requestContext()
+	defer cancel()
+	tx := x.client.Txn(ctx)
 	// val is already a string; the Sprintf("%v") that used to wrap it bought nothing
 	tx.If(clientv3.Compare(clientv3.CreateRevision(key), "=", 0)).
 		Then(clientv3.OpPut(key, val, clientv3.WithLease(x.leaseId)))
@@ -293,7 +303,9 @@ func (x *providerEtcd) setTxn(key string, val string) bool {
 // removeTxn deletes key if its current value equals val. As with setTxn, false covers both a
 // value mismatch and an etcd error, so the etcd error is logged here.
 func (x *providerEtcd) removeTxn(key string, val string) bool {
-	tx := x.client.Txn(context.Background())
+	ctx, cancel := x.requestContext()
+	defer cancel()
+	tx := x.client.Txn(ctx)
 	tx.If(clientv3.Compare(clientv3.Value(key), "=", val)).
 		Then(clientv3.OpDelete(key))
 	txnRes, err := tx.Commit()
@@ -330,7 +342,9 @@ func (x *providerEtcd) keepAlive(keepAliveChan <-chan *clientv3.LeaseKeepAliveRe
 // watch are built on, filling nodeMap from it. Returns the snapshot revision so the watch can
 // anchor at rev+1 and miss nothing in between.
 func (x *providerEtcd) loadMembers() (int64, error) {
-	rsp, err := x.client.Get(context.Background(), x.config.getMemberPrefix(), clientv3.WithPrefix())
+	ctx, cancel := x.requestContext()
+	defer cancel()
+	rsp, err := x.client.Get(ctx, x.config.getMemberPrefix(), clientv3.WithPrefix())
 	if err != nil {
 		return 0, errors.Join(err, errors.New("first load node state err"))
 	}
@@ -347,7 +361,7 @@ func (x *providerEtcd) loadMembers() (int64, error) {
 
 // watchMembers starts the member watch at rev+1, rev being loadMembers()'s snapshot revision.
 func (x *providerEtcd) watchMembers(rev int64) error {
-	wch := x.client.Watch(context.Background(), x.config.getMemberPrefix(), clientv3.WithPrefix(), clientv3.WithRev(rev+1))
+	wch := x.client.Watch(x.client.Ctx(), x.config.getMemberPrefix(), clientv3.WithPrefix(), clientv3.WithRev(rev+1))
 	go func() {
 		for v := range wch {
 			// A terminated watch is TERMINAL: one response with Err() set, then the channel closes.
@@ -453,8 +467,10 @@ func (x *providerEtcd) GetNodes() ([]tNodeState, int64) {
 }
 
 func (x *providerEtcd) GetNodeExtData(subKey string) (string, error) {
+	ctx, cancel := x.requestContext()
+	defer cancel()
 	key := x.config.getMemberExtDataPath(subKey, x.config.state.NodeId)
-	rsp, err := x.client.Get(context.Background(), key)
+	rsp, err := x.client.Get(ctx, key)
 	if err != nil {
 		return "", err
 	}
@@ -466,27 +482,33 @@ func (x *providerEtcd) GetNodeExtData(subKey string) (string, error) {
 
 // SetNodeExtData writes node ext data bound to this node's lease, so it dies with the node.
 func (x *providerEtcd) SetNodeExtData(subKey string, val string) error {
+	ctx, cancel := x.requestContext()
+	defer cancel()
 	key := x.config.getMemberExtDataPath(subKey, x.config.state.NodeId)
-	_, err := x.client.Put(context.Background(), key, val, clientv3.WithLease(x.leaseId))
+	_, err := x.client.Put(ctx, key, val, clientv3.WithLease(x.leaseId))
 	return err
 }
 
 func (x *providerEtcd) RemoveNodeExtData(subKey string) error {
+	ctx, cancel := x.requestContext()
+	defer cancel()
 	key := x.config.getMemberExtDataPath(subKey, x.config.state.NodeId)
-	_, err := x.client.Delete(context.Background(), key)
+	_, err := x.client.Delete(ctx, key)
 	return err
 }
 
 func (x *providerEtcd) WatchNodeExtData(subKey string, f func(key, val string)) error {
+	ctx, cancel := x.requestContext()
+	defer cancel()
 	key := x.config.getMemberExtDataPath(subKey)
-	rsp, err := x.client.Get(context.Background(), key, clientv3.WithPrefix())
+	rsp, err := x.client.Get(ctx, key, clientv3.WithPrefix())
 	if err != nil {
 		return errors.Join(err, errors.New("first load node ext data err"))
 	}
 	for _, kv := range rsp.Kvs {
 		f(string(kv.Key), string(kv.Value))
 	}
-	wch := x.client.Watch(context.Background(), key, clientv3.WithPrefix(), clientv3.WithRev(rsp.Header.Revision+1))
+	wch := x.client.Watch(x.client.Ctx(), key, clientv3.WithPrefix(), clientv3.WithRev(rsp.Header.Revision+1))
 	go func() {
 		for v := range wch {
 			// terminal for this watch, and `stopping`-guarded: see watchMembers
@@ -506,4 +528,12 @@ func (x *providerEtcd) WatchNodeExtData(subKey string, f func(key, val string)) 
 		}
 	}()
 	return nil
+}
+
+func (x *providerEtcd) requestContext() (context.Context, context.CancelFunc) {
+	timeout := defaultEtcdRequestTimeout
+	if x.config != nil && x.config.etcdRequestTimeout > 0 {
+		timeout = x.config.etcdRequestTimeout
+	}
+	return context.WithTimeout(x.client.Ctx(), timeout)
 }

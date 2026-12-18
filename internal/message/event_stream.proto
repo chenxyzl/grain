@@ -1,0 +1,6 @@
+syntax = "proto3";
+package grain.internal.message;
+option go_package = "github.com/chenxyzl/grain/internal/message";
+
+// Retry failed event-stream registrations. Local framework scheduling only.
+message RetryEventRegistrations {}

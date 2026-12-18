@@ -34,3 +34,7 @@ History uses prefixes including `fix:`, `perf:`, `ref:`, and combinations such a
 Only call reentrant `BaseActor.Ask` from the current normal handler, never a spawned goroutine or lifecycle hook. Preserve serialized actor execution and shutdown accounting for suspended handlers.
 
 If `.codegraph/` exists at the repository root, use `codegraph_explore` or `codegraph explore "<question or symbol>"` before searching or reading code. Otherwise, skip CodeGraph; do not initialize an index automatically.
+
+## Change history
+
+For each problem fixed, append the date, symptom, resulting behavior, and any caller migration steps to CHANGELIST.md. Preserve earlier entries.

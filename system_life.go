@@ -15,7 +15,7 @@ import (
 func (x *system) Start() {
 	// A Serve failure means this node can no longer receive anything, so escalate it into the
 	// normal shutdown path instead of letting the transport panic the process from a goroutine.
-	x.rpcService = remote.NewRpcServer(x.RecvEnvelope, x.config.grpcListenAddr, x.ForceStop)
+	x.rpcService = remote.NewRpcServer(x.RecvEnvelope, x.config.grpcListenAddr, x.ForceStop, x.Logger())
 	if err := x.rpcService.Start(); err != nil {
 		panic(errors.Join(err, errors.New("grpc server start failed")))
 	}
@@ -109,7 +109,7 @@ func (x *system) stopActors() bool {
 	x.Logger().Info("stop all actors begin")
 	// Refuse on-demand activation from here on: grpc still listens (stopped only after this
 	// returns), so inbound envelopes would spawn actors nothing poisons.
-	x.draining.Store(true)
+	x.registry.closeRegistration()
 	// wake Asks blocked on a reply so shutdown doesn't wait out askTimeout
 	x.wakePendingAsks()
 	// both phases run even if the first times out: the second still poisons what is left

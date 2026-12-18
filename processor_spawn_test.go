@@ -142,3 +142,38 @@ func TestRegistryOnlyPublishesAndRemovesExpectedInstance(t *testing.T) {
 		t.Fatal("stale cleanup removed replacement")
 	}
 }
+
+func TestOnDemandCreationCannotPublishAfterShutdown(t *testing.T) {
+	sys := newTestSystem(t)
+	sys.logger.Store(discardLogger())
+	entered, release := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	var starts atomic.Int32
+	opts := newOpts(func() IActor {
+		close(entered)
+		<-release
+		return &schedulerTestActor{onStart: func() { starts.Add(1) }}
+	}, withOptsDirectSelf("late-on-demand", sys.addr, sys))
+	result := make(chan iProcess, 1)
+	go func() { result <- getOrSpawnProcessor(sys, opts) }()
+	receiveTestValue(t, entered)
+	if !sys.stopActors() {
+		t.Fatal("shutdown waited for an unpublished producer")
+	}
+	unblock()
+	if proc := receiveTestValue(t, result); proc != nil {
+		t.Fatal("on-demand creation published after shutdown")
+	}
+	if sys.registry.lookup(opts._self.GetId()) != nil || starts.Load() != 0 {
+		t.Fatal("refused actor was registered or started")
+	}
+
+	opts.producer = func() IActor { t.Fatal("shutdown must refuse before invoking another producer"); return nil }
+	if getOrSpawnProcessor(sys, opts) != nil {
+		t.Fatal("on-demand creation accepted after shutdown")
+	}
+	if _, err := spawnNewProcessor(sys, opts); !errors.Is(err, ErrSystemStopping) {
+		t.Fatalf("explicit creation after shutdown: %v", err)
+	}
+}

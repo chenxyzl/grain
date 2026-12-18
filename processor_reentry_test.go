@@ -615,3 +615,5 @@ func TestPreStopRunsOnceWhileBlocked(t *testing.T) {
 }
 
 func (f *fakeSys) getProcessorCreator() *processorCreator { return &f.processorCreation }
+
+func (f *fakeSys) isDraining() bool { return false }
