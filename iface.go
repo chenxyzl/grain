@@ -16,6 +16,7 @@ type iSystem interface {
 	getConfig() *config
 	getRegistry() iRegistry
 	getProcessorCreator() *processorCreator
+	isDraining() bool
 	getProvider() iProvider
 	getAddrHash() *AddrHash
 	nextSnId() uint64

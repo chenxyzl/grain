@@ -56,25 +56,28 @@ func (x *streamWriteActor) Started() {
 	x.remote = stream
 	// One Recv, then stop: the stream is write-only, so any return from Recv is terminal —
 	// either the stream died or the peer sent something it never should have.
-	go func() {
-		unknownMsg, err := stream.Recv()
-		switch {
-		// err == nil MUST be tested first: status.Code(nil) is codes.OK, so a lower arm would
-		// swallow it and log a protocol violation as a routine close.
-		case err == nil:
-			x.Logger().Warn("streamWriteActor got a msg from remote, but this stream is write-only",
-				"address", x.address, "unexpectedMsg", unknownMsg)
-		case errors.Is(err, io.EOF):
-			x.Logger().Info("streamWriteActor stream closed by peer", "address", x.address)
-		case status.Code(err) == codes.Canceled || status.Code(err) == codes.Unavailable:
-			x.Logger().Info("streamWriteActor stream closed", "address", x.address,
-				"code", status.Code(err))
-		default:
-			x.Logger().Warn("streamWriteActor stream failed", "address", x.address,
-				"code", status.Code(err), "err", err)
-		}
-		x.GetSystem().Poison(x.Self())
-	}()
+	owner := x.GetSystem().getRegistry().lookup(x.Self().GetId())
+	go x.watchStream(stream, owner)
+}
+
+func (x *streamWriteActor) watchStream(stream remote2.Remoting_ListenClient, owner iProcess) {
+	unknownMsg, err := stream.Recv()
+	switch {
+	// err == nil MUST be tested first: status.Code(nil) is codes.OK, so a lower arm would
+	// swallow it and log a protocol violation as a routine close.
+	case err == nil:
+		x.Logger().Warn("streamWriteActor got a msg from remote, but this stream is write-only",
+			"address", x.address, "unexpectedMsg", unknownMsg)
+	case errors.Is(err, io.EOF):
+		x.Logger().Info("streamWriteActor stream closed by peer", "address", x.address)
+	case status.Code(err) == codes.Canceled || status.Code(err) == codes.Unavailable:
+		x.Logger().Info("streamWriteActor stream closed", "address", x.address,
+			"code", status.Code(err))
+	default:
+		x.Logger().Warn("streamWriteActor stream failed", "address", x.address,
+			"code", status.Code(err), "err", err)
+	}
+	owner.poison()
 }
 
 func (x *streamWriteActor) PreStop() {

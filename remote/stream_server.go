@@ -34,12 +34,15 @@ type RpcService struct {
 
 // NewRpcServer builds the node's inbound grpc server. listenAddr is the host:port to bind;
 // "" means ":0" — every interface, kernel-assigned port. onFatal, when non-nil, is called if Serve
-// returns an unexpected error; it must not block.
-func NewRpcServer(iRpcReceiver iRpcReceiver, listenAddr string, onFatal func(error)) *RpcService {
+// returns an unexpected error; it must not block. A nil logger selects slog.Default().
+func NewRpcServer(iRpcReceiver iRpcReceiver, listenAddr string, onFatal func(error), logger *slog.Logger) *RpcService {
 	if listenAddr == "" {
 		listenAddr = ":0"
 	}
-	return &RpcService{iRpcReceiver: iRpcReceiver, listenAddr: listenAddr, onFatal: onFatal}
+	if logger == nil {
+		logger = slog.Default()
+	}
+	return &RpcService{iRpcReceiver: iRpcReceiver, listenAddr: listenAddr, onFatal: onFatal, logger: logger}
 }
 
 func (x *RpcService) Listen(server Remoting_ListenServer) error {
@@ -88,7 +91,7 @@ func (x *RpcService) Start() error {
 		return fmt.Errorf("parse listen addr err: %w", err)
 	}
 	x.addr = net.JoinHostPort(x.advertiseHost(), port)
-	x.logger = slog.With("rpcService", x.addr)
+	x.logger = x.logger.With("rpcService", x.addr)
 	// Server and err MUST stay in locals: Stop() nils x.gs concurrently, so reading the field
 	// in the goroutine can hand Serve a nil *grpc.Server — a panic nothing recovers.
 	gs := grpc.NewServer()
