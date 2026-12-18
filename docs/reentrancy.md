@@ -64,7 +64,7 @@ Started 失败时不调用 PreStop，但已取得的集群注册仍清理。停�
 
 Poison 是独立停止门闩，不受 mailbox 满载影响。真正停止时注销 registry，并按本实例是否拥有注册决定集群清理。停止未排空不提前撤销节点 lease 的现有保护保留。
 
-系统 pending 注册持 `pendingRegistrationMu.RLock` 直到并发安全的 pending 表完成写入，允许多个 Ask 并行注册。shutdown 持同一把 RWMutex 的写锁关闭新 Ask 并快照已有等待者，随后在锁外唤醒。回复与取消只使用 pending 表的分片锁，不反向获取注册锁。新 Ask 返回 `message.CodeSystemStopping`。
+系统 pending 注册持 `pendingRegistrationMu.RLock` 直到并发安全的 pending 表完成写入，允许多个 Ask 并行注册。shutdown 持同一把 RWMutex 的写锁关闭新 Ask 并快照已有等待者，随后在锁外唤醒。回复与取消只使用 pending 表的分片锁，不反向获取注册锁。进入关闭阶段后，SpawnNamed 和新 Ask 返回 `grain.ErrSystemStopping`。
 
 ## 执行身份与使用约束
 
@@ -72,9 +72,9 @@ Poison 是独立停止门闩，不受 mailbox 满载影响。真正停止时注�
 
 没有采用普通 ThreadLocal：它与 pprof 标签共用 runtime 字段，pprof.Do 可能覆盖身份。当前方案兼容 pprof.Do，不需要 routinex。
 
-- 子 goroutine 或其他 actor 的 handler 调用 BaseActor.Ask：返回 `message.CodeAskInvalidContext`，不发送请求。
-- Started、PreStop 调用：返回 `message.CodeAskNotRunning`。
-- NoReentryAsk 供 main、HTTP handler 等非 actor 调用者使用，不释放 actor 许可。
+- 子 goroutine 或其他 actor 的 handler 调用 BaseActor.Ask：返回 `grain.ErrAskInvalidContext`，不发送请求。
+- Started、PreStop 调用：返回 `grain.ErrAskNotRunning`。
+- `grain.Ask[T](ctx, target, msg)` 供 main、HTTP handler 等非 actor 调用者使用，不释放 actor 许可。
 - 用户 defer/recover 在重新取得执行许可后执行，不会在 Ask 异常时与其他 handler 并行访问 actor 状态。
 
 ## 边界与性能
@@ -89,7 +89,7 @@ mailbox 上限不限制挂起调用栈；没有增加可能阻断 A→B→A 的�
 
 ## 创建与注册边界
 
-registry 只维护 actor ID 索引：`lookup(id)` 查询，`register(id, proc)` 原子注册并返回实际实例及是否插入，`remove(id, expected)` 只移除匹配的实例。注册不会执行工厂，也不会启动调度。
+registry 维护 actor ID 索引与注册关闭状态：`lookup(id)` 查询，`register(id, proc)` 原子注册并返回实际实例及是否插入，`remove(id, expected)` 只移除匹配的实例。注册不会执行工厂，也不会启动调度。
 
 `processor_spawn.go` 提供两个入口：`spawnNewProcessor` 对重复 ID 返回 ErrNameExists，`getOrSpawnProcessor` 复用已发布实例。两者共享每个 system 的 processorCreator，同一 ID 的构造串行，不同 ID 可并行；工厂运行期间不持有协调器的全局锁。协调槽只在创建者持有或等待期间保留，通过 defer 在正常返回、panic、Goexit 时释放。
 

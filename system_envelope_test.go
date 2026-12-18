@@ -5,43 +5,35 @@ import (
 	"testing"
 	"time"
 
-	"github.com/chenxyzl/grain/al/safemap"
-	"github.com/chenxyzl/grain/message"
-	"github.com/chenxyzl/grain/remote"
-	"github.com/chenxyzl/grain/uuid"
+	"github.com/chenxyzl/grain/internal/message"
+	"github.com/chenxyzl/grain/internal/remote"
+	"github.com/chenxyzl/grain/internal/uuid"
 	"google.golang.org/protobuf/proto"
 )
 
 // fakeProvider implements only the node-set queries routing needs; the rest panics (nil embed).
 type fakeProvider struct {
-	iProvider
-	nodes []tNodeState
+	clusterProvider
+	nodes []nodeState
 }
 
-func (f *fakeProvider) GetNodes() ([]tNodeState, int64) { return f.nodes, 1 }
-func (f *fakeProvider) GetNodesVersion() int64          { return 1 }
+func (f *fakeProvider) nodeSnapshot() ([]nodeState, int64) { return f.nodes, 1 }
+func (f *fakeProvider) nodesVersion() int64                { return 1 }
 
-// newTestSystem builds a real *system on a fakeProvider: envelope and routing paths, no etcd.
-func newTestSystem(t *testing.T) *system { return newTestSystemTB(t) }
+// newTestSystem builds a real *System on a fakeProvider: envelope and routing paths, no etcd.
+func newTestSystem(t *testing.T) *System { return newTestSystemTB(t) }
 
 // newTestSystemTB is the testing.TB form, so benchmarks can use it too.
-func newTestSystemTB(t testing.TB) *system {
+func newTestSystemTB(t testing.TB) *System {
 	t.Helper()
 	// Spawn's generated names come from the uuid generator, so it must be seeded first
-	_ = uuid.Init(1)
-	sys := &system{
-		config:   newConfig("test", "0.0.1", []string{"127.0.0.1:2379"}),
-		addr:     "10.10.108.145:50685",
-		pending:  safemap.NewIntC[uint64, chan proto.Message](),
-		addrHash: newAddrHash(),
-		// cap-1, as NewSystem builds it. WaitStopSignal selects on this and ForceStop sends to
-		// it, so leaving it nil makes both block forever.
-		forceCloseChan: make(chan bool, 1),
-	}
-	// logger left unset, so Logger() falls back to slog.Default() as it does before Start()
-	sys.registry = newRegistry()
+	ids, _ := uuid.NewUUID(1)
+	sys := newSystem(newConfig("test", "0.0.1", []string{"127.0.0.1:2379"}))
+	sys.addr = "10.10.108.145:50685"
+	sys.ids = ids
+	sys.lifecycle.setPhase(systemRunning)
 	sys.clusterProvider = &fakeProvider{
-		nodes: []tNodeState{{NodeId: 1, Address: sys.addr, Kinds: []string{"player"}}},
+		nodes: []nodeState{{NodeId: 1, Address: sys.addr, Kinds: []string{"player"}}},
 	}
 	return sys
 }
@@ -69,7 +61,7 @@ func (a *recorder) Receive(ctx Context) {
 func TestRecvEnvelopeEmptySenderStaysNil(t *testing.T) {
 	sys := newTestSystem(t)
 	act := &recorder{got: make(chan ActorRef, 1), nil_: make(chan bool, 1)}
-	ref, err0 := sys.SpawnNamed(func() IActor { return act }, "target")
+	ref, err0 := sys.SpawnNamed(func() Actor { return act }, "target")
 	if err0 != nil {
 		t.Fatal(err0)
 	}
@@ -78,8 +70,8 @@ func TestRecvEnvelopeEmptySenderStaysNil(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sys.RecvEnvelope(&remote.Envelope{
-		Target:  ref.GetId(),
+	sys.recvEnvelope(&remote.Envelope{
+		Target:  ref.ID(),
 		Sender:  "", // a remote Tell has no sender
 		MsgName: string(proto.MessageName(&message.Subscribe{})),
 		Content: body,
@@ -91,7 +83,7 @@ func TestRecvEnvelopeEmptySenderStaysNil(t *testing.T) {
 		if !isNil {
 			t.Errorf("ctx.Sender() must be nil for a remote Tell with no sender, got %#v "+
 				"(kind=%q name=%q) — `if ctx.Sender() != nil` is a false positive",
-				sender, sender.GetKind(), sender.GetName())
+				sender, sender.Kind(), sender.Name())
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("the envelope was never delivered")
@@ -102,16 +94,16 @@ func TestRecvEnvelopeEmptySenderStaysNil(t *testing.T) {
 func TestRecvEnvelopeKeepsRealSender(t *testing.T) {
 	sys := newTestSystem(t)
 	act := &recorder{got: make(chan ActorRef, 1), nil_: make(chan bool, 1)}
-	ref, err0 := sys.SpawnNamed(func() IActor { return act }, "target2")
+	ref, err0 := sys.SpawnNamed(func() Actor { return act }, "target2")
 	if err0 != nil {
 		t.Fatal(err0)
 	}
 	senderRef := newDirectActorRef("local", "peer", "otheraddr", sys)
 
 	body, _ := proto.Marshal(&message.Subscribe{EventName: "e"})
-	sys.RecvEnvelope(&remote.Envelope{
-		Target:  ref.GetId(),
-		Sender:  senderRef.GetId(),
+	sys.recvEnvelope(&remote.Envelope{
+		Target:  ref.ID(),
+		Sender:  senderRef.ID(),
 		MsgName: string(proto.MessageName(&message.Subscribe{})),
 		Content: body,
 	})
@@ -122,8 +114,8 @@ func TestRecvEnvelopeKeepsRealSender(t *testing.T) {
 		if isNil {
 			t.Fatal("a real sender AID was dropped")
 		}
-		if sender.GetName() != "peer" || sender.GetDirectAddr() != "otheraddr" {
-			t.Errorf("sender not reconstructed: name=%q addr=%q", sender.GetName(), sender.GetDirectAddr())
+		if sender.Name() != "peer" || sender.directAddress() != "otheraddr" {
+			t.Errorf("sender not reconstructed: name=%q addr=%q", sender.Name(), sender.directAddress())
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("the envelope was never delivered")
@@ -137,16 +129,16 @@ func TestRecvEnvelopeRejectsGarbage(t *testing.T) {
 	name := string(proto.MessageName(&message.Subscribe{}))
 
 	// must not be dereferenced
-	sys.RecvEnvelope(nil)
+	sys.recvEnvelope(nil)
 	// empty target has nothing to route to
-	sys.RecvEnvelope(&remote.Envelope{Target: "", MsgName: name, Content: body})
+	sys.recvEnvelope(&remote.Envelope{Target: "", MsgName: name, Content: body})
 }
 
 // TestSpawnNamedDuplicateReturnsError: a duplicate named spawn returns ErrNameExists rather
 // than panicking, and leaves the original registration intact.
 func TestSpawnNamedDuplicateReturnsError(t *testing.T) {
 	sys := newTestSystem(t)
-	producer := func() IActor { return &recorder{got: make(chan ActorRef, 1), nil_: make(chan bool, 1)} }
+	producer := func() Actor { return &recorder{got: make(chan ActorRef, 1), nil_: make(chan bool, 1)} }
 
 	first, err := sys.SpawnNamed(producer, "dup")
 	if err != nil {
@@ -167,7 +159,7 @@ func TestSpawnNamedDuplicateReturnsError(t *testing.T) {
 		t.Errorf("a failed spawn must return a nil ref, got %v", second)
 	}
 	// The original must be untouched and still registered.
-	if sys.registry.lookup(first.GetId()) == nil {
+	if sys.registry.lookup(first.ID()) == nil {
 		t.Error("the failed duplicate spawn evicted the original actor")
 	}
 }
@@ -177,13 +169,16 @@ func TestSpawnGeneratedNameNeverCollides(t *testing.T) {
 	sys := newTestSystem(t)
 	seen := map[string]bool{}
 	for range 50 {
-		ref := sys.Spawn(func() IActor { return &recorder{got: make(chan ActorRef, 1), nil_: make(chan bool, 1)} })
+		ref, err := sys.Spawn(func() Actor { return &recorder{got: make(chan ActorRef, 1), nil_: make(chan bool, 1)} })
+		if err != nil {
+			t.Fatal(err)
+		}
 		if ref == nil {
 			t.Fatal("Spawn returned nil")
 		}
-		if seen[ref.GetId()] {
-			t.Fatalf("Spawn produced a duplicate id: %s", ref.GetId())
+		if seen[ref.ID()] {
+			t.Fatalf("Spawn produced a duplicate id: %s", ref.ID())
 		}
-		seen[ref.GetId()] = true
+		seen[ref.ID()] = true
 	}
 }

@@ -3,10 +3,12 @@ package etcd_test
 import (
 	"context"
 	"fmt"
+	"os"
 	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"go.etcd.io/etcd/api/v3/etcdserverpb"
 	clientv3 "go.etcd.io/etcd/client/v3"
@@ -17,25 +19,30 @@ var incKey int64 = 100000
 const ttlTime = 10 //ttl的单位都是秒 =
 
 func TestEtcdIfCreate(t *testing.T) {
-	etcdClient, err := clientv3.New(clientv3.Config{Endpoints: []string{"127.0.0.1:2379"}})
+	endpoint := os.Getenv("GRAIN_TEST_ETCD")
+	if endpoint == "" {
+		t.Skip("set GRAIN_TEST_ETCD to run the integration test")
+	}
+	client, err := clientv3.New(clientv3.Config{Endpoints: []string{endpoint}})
 	if err != nil {
-		t.Error()
+		t.Fatal(err)
 	}
-	if etcdClient == nil {
-		panic("nil etcd client")
+	defer client.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	lease, err := client.Grant(ctx, 30)
+	if err != nil {
+		t.Fatal(err)
 	}
+	defer client.Revoke(ctx, lease.ID)
 	for i := 1; i <= 1000; i++ {
-		key := "/test/batch/" + strconv.Itoa(i)
-		tx := etcdClient.Txn(context.Background())
-		txnRes, err := tx.If(clientv3.Compare(clientv3.CreateRevision(key), "=", 0)).
-			Then(clientv3.OpPut(key, fmt.Sprintf("%v", i))).
-			Else().
-			Commit()
-		if err != nil || !txnRes.Succeeded {
-			t.Error()
+		key := fmt.Sprintf("/test/%d/batch/%d", lease.ID, i)
+		result, err := client.Txn(ctx).If(clientv3.Compare(clientv3.CreateRevision(key), "=", 0)).
+			Then(clientv3.OpPut(key, fmt.Sprint(i), clientv3.WithLease(lease.ID))).Commit()
+		if err != nil || !result.Succeeded {
+			t.Fatalf("create %s: %v", key, err)
 		}
 	}
-	_ = etcdClient.Close()
 }
 
 func BenchmarkEtcdIfCreate(b *testing.B) {

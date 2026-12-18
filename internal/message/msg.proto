@@ -1,6 +1,6 @@
 syntax = "proto3";
-package message;
-option go_package = "github.com/chenxyzl/grain/message";
+package grain.internal.message;
+option go_package = "github.com/chenxyzl/grain/internal/message";
 
 //Initialized  -- call after actor new
 message Initialize{}

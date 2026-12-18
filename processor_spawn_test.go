@@ -11,11 +11,11 @@ import (
 func TestProcessorSpawnPoliciesShareCreationReservation(t *testing.T) {
 	sys := newTestSystem(t)
 	var builds, starts atomic.Int32
-	opts := newOpts(func() IActor {
+	opts := newOpts(func() Actor {
 		builds.Add(1)
 		return &schedulerTestActor{onStart: func() { starts.Add(1) }}
 	}, withOptsDirectSelf("shared-spawn", sys.addr, sys))
-	results := make(chan iProcess, 64)
+	results := make(chan process, 64)
 	failures := make(chan error, 64)
 	start := make(chan struct{})
 	var workers sync.WaitGroup
@@ -23,7 +23,12 @@ func TestProcessorSpawnPoliciesShareCreationReservation(t *testing.T) {
 		workers.Go(func() {
 			<-start
 			if i%2 == 0 {
-				results <- getOrSpawnProcessor(sys, opts)
+				proc, err := getOrSpawnProcessor(sys, opts)
+				if err != nil {
+					failures <- err
+					return
+				}
+				results <- proc
 				return
 			}
 			proc, err := spawnNewProcessor(sys, opts)
@@ -43,7 +48,7 @@ func TestProcessorSpawnPoliciesShareCreationReservation(t *testing.T) {
 	for err := range failures {
 		t.Errorf("unexpected spawn error: %v", err)
 	}
-	winner := sys.registry.lookup(opts._self.GetId())
+	winner := sys.registry.lookup(opts.selfRef.ID())
 	if winner == nil {
 		t.Fatal("nothing registered")
 	}
@@ -57,7 +62,7 @@ func TestProcessorSpawnPoliciesShareCreationReservation(t *testing.T) {
 	if builds.Load() != 1 {
 		t.Fatalf("producer called %d times", builds.Load())
 	}
-	creator := sys.getProcessorCreator()
+	creator := &sys.processorCreation
 	creator.mu.Lock()
 	active := len(creator.active)
 	creator.mu.Unlock()
@@ -72,10 +77,10 @@ func TestProcessorCreationOfDifferentIDsRunsConcurrently(t *testing.T) {
 	release := make(chan struct{})
 	unblock := sync.OnceFunc(func() { close(release) })
 	t.Cleanup(unblock)
-	results := make(chan iProcess, 2)
+	results := make(chan process, 2)
 	for _, id := range []string{"independent-a", "independent-b"} {
-		opts := newOpts(func() IActor { entered <- struct{}{}; <-release; return &schedulerTestActor{} }, withOptsDirectSelf(id, sys.addr, sys))
-		go func() { results <- getOrSpawnProcessor(sys, opts) }()
+		opts := newOpts(func() Actor { entered <- struct{}{}; <-release; return &schedulerTestActor{} }, withOptsDirectSelf(id, sys.addr, sys))
+		go func() { proc, _ := getOrSpawnProcessor(sys, opts); results <- proc }()
 	}
 	receiveTestValue(t, entered)
 	receiveTestValue(t, entered) // both producers must run before either is released
@@ -89,7 +94,7 @@ func TestProcessorCreationFailureReleasesReservation(t *testing.T) {
 	for _, mode := range []string{"panic", "goexit"} {
 		t.Run(mode, func(t *testing.T) {
 			sys := newTestSystem(t)
-			opts := newOpts(func() IActor {
+			opts := newOpts(func() Actor {
 				if mode == "goexit" {
 					runtime.Goexit()
 				}
@@ -98,14 +103,14 @@ func TestProcessorCreationFailureReleasesReservation(t *testing.T) {
 			done := make(chan struct{})
 			go func() { defer close(done); defer func() { _ = recover() }(); getOrSpawnProcessor(sys, opts) }()
 			receiveTestValue(t, done)
-			if sys.registry.lookup(opts._self.GetId()) != nil {
+			if sys.registry.lookup(opts.selfRef.ID()) != nil {
 				t.Fatal("failed producer published a processor")
 			}
-			opts.producer = func() IActor { return &schedulerTestActor{} }
-			result := make(chan iProcess, 1)
-			go func() { result <- getOrSpawnProcessor(sys, opts) }()
+			opts.producer = func() Actor { return &schedulerTestActor{} }
+			result := make(chan process, 1)
+			go func() { proc, _ := getOrSpawnProcessor(sys, opts); result <- proc }()
 			receiveTestValue(t, result).poison()
-			creator := sys.getProcessorCreator()
+			creator := &sys.processorCreation
 			creator.mu.Lock()
 			active := len(creator.active)
 			creator.mu.Unlock()
@@ -127,18 +132,18 @@ func TestRegistryOnlyPublishesAndRemovesExpectedInstance(t *testing.T) {
 	ref := newClusterActorRef("player", "registry-only", nil)
 	first := &registrationProbe{stubProc: stubProc{ref: ref}}
 	second := &registrationProbe{stubProc: stubProc{ref: ref}}
-	actual, inserted := reg.register(ref.GetId(), first)
+	actual, inserted := reg.register(ref.ID(), first)
 	if actual != first || !inserted || first.starts != 0 {
 		t.Fatal("register must publish without starting")
 	}
-	actual, inserted = reg.register(ref.GetId(), second)
+	actual, inserted = reg.register(ref.ID(), second)
 	if actual != first || inserted || second.starts != 0 {
 		t.Fatal("register replaced or started a duplicate")
 	}
-	reg.remove(ref.GetId(), first)
-	reg.register(ref.GetId(), second)
-	reg.remove(ref.GetId(), first)
-	if reg.lookup(ref.GetId()) != second {
+	reg.remove(ref.ID(), first)
+	reg.register(ref.ID(), second)
+	reg.remove(ref.ID(), first)
+	if reg.lookup(ref.ID()) != second {
 		t.Fatal("stale cleanup removed replacement")
 	}
 }
@@ -150,13 +155,13 @@ func TestOnDemandCreationCannotPublishAfterShutdown(t *testing.T) {
 	unblock := sync.OnceFunc(func() { close(release) })
 	defer unblock()
 	var starts atomic.Int32
-	opts := newOpts(func() IActor {
+	opts := newOpts(func() Actor {
 		close(entered)
 		<-release
 		return &schedulerTestActor{onStart: func() { starts.Add(1) }}
 	}, withOptsDirectSelf("late-on-demand", sys.addr, sys))
-	result := make(chan iProcess, 1)
-	go func() { result <- getOrSpawnProcessor(sys, opts) }()
+	result := make(chan process, 1)
+	go func() { proc, _ := getOrSpawnProcessor(sys, opts); result <- proc }()
 	receiveTestValue(t, entered)
 	if !sys.stopActors() {
 		t.Fatal("shutdown waited for an unpublished producer")
@@ -165,12 +170,12 @@ func TestOnDemandCreationCannotPublishAfterShutdown(t *testing.T) {
 	if proc := receiveTestValue(t, result); proc != nil {
 		t.Fatal("on-demand creation published after shutdown")
 	}
-	if sys.registry.lookup(opts._self.GetId()) != nil || starts.Load() != 0 {
+	if sys.registry.lookup(opts.selfRef.ID()) != nil || starts.Load() != 0 {
 		t.Fatal("refused actor was registered or started")
 	}
 
-	opts.producer = func() IActor { t.Fatal("shutdown must refuse before invoking another producer"); return nil }
-	if getOrSpawnProcessor(sys, opts) != nil {
+	opts.producer = func() Actor { t.Fatal("shutdown must refuse before invoking another producer"); return nil }
+	if proc, _ := getOrSpawnProcessor(sys, opts); proc != nil {
 		t.Fatal("on-demand creation accepted after shutdown")
 	}
 	if _, err := spawnNewProcessor(sys, opts); !errors.Is(err, ErrSystemStopping) {

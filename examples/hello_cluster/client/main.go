@@ -1,34 +1,49 @@
 package main
 
 import (
-	"examples/testpb"
+	"context"
 	"log/slog"
+	"os"
+	"os/signal"
 	"strconv"
+	"syscall"
 	"time"
+
+	"examples/testpb"
 
 	"github.com/chenxyzl/grain"
 )
 
 func main() {
-	grain.InitLog("./test.log", slog.LevelInfo)
-	system := grain.NewSystem("hello_cluster", "0.0.1", []string{"127.0.0.1:2379"},
-		grain.WithConfigAskTimeout(time.Second*1))
+	system, err := grain.NewSystem("hello_cluster", grain.WithLogger(grain.NewLogger("./test.log", slog.LevelInfo)),
+		grain.WithVersion("0.0.1"), grain.WithEtcdEndpoints("127.0.0.1:2379"),
+		grain.WithAskTimeout(time.Second*1))
+	if err != nil {
+		panic(err)
+	}
 	system.Logger().Warn("system starting")
-	system.Start()
+	if err = system.Start(context.Background()); err != nil {
+		panic(err)
+	}
 	system.Logger().Warn("system started successfully")
-	actorRef := system.GetClusterActorRef("player", "123456")
-	if actorRef == nil {
-		panic("GetClusterActorRef failed")
+	actorRef, err := system.ClusterRef("player", "123456")
+	if err != nil {
+		panic(err)
 	}
 
 	c := time.NewTicker(3 * time.Second)
 	go func() {
 		times := 0
-		for range c.C {
+		for {
+			select {
+			case <-system.Done():
+				return
+			case <-c.C:
+			}
 			times++
 			actorRef.Tell(&testpb.Hello{Name: "hello tell, times:" + strconv.Itoa(times)})
 			system.Logger().Info("ask: ", "target", actorRef)
-			reply, err := grain.NoReentryAsk[*testpb.HelloReply](actorRef, &testpb.HelloAsk{Name: "xxx, times:" + strconv.Itoa(times)})
+			reply, err := grain.Ask[*testpb.HelloReply](context.Background(), actorRef, &testpb.HelloAsk{Name: "xxx, times:" + strconv.Itoa(times)})
 			if err != nil {
 				system.Logger().Error(err.Error())
 			}
@@ -37,6 +52,15 @@ func main() {
 	}()
 
 	//wait ctrl+c
-	system.WaitStopSignal(func() { c.Stop() }, nil)
+	defer c.Stop()
+	signals, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer cancel()
+	select {
+	case <-signals.Done():
+	case <-system.Done():
+	}
+	if err := system.Shutdown(context.Background()); err != nil {
+		panic(err)
+	}
 	system.Logger().Warn("system stopped successfully")
 }

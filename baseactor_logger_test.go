@@ -13,7 +13,7 @@ func TestActorLoggerInheritsSystemAttrs(t *testing.T) {
 	var buf bytes.Buffer
 	sys := newFakeSys()
 	// mirror what system.init() builds: the system logger already carries system+node
-	sys.logger = slog.New(slog.NewTextHandler(&buf, nil)).With("system", "1.2.3.4:9000", "node", 7)
+	sys.logger.Store(slog.New(slog.NewTextHandler(&buf, nil)).With("system", "1.2.3.4:9000", "node", 7))
 
 	act := &replier{}
 	p := newTestProcessor(sys, act, 8)

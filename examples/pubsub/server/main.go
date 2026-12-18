@@ -1,17 +1,22 @@
 package main
 
 import (
-	"examples/pubsub/shared"
-	"examples/testpb"
+	"context"
 	"fmt"
 	"log/slog"
+	"os"
+	"os/signal"
 	"strconv"
+	"syscall"
 	"time"
+
+	"examples/pubsub/shared"
+	"examples/testpb"
 
 	"github.com/chenxyzl/grain"
 )
 
-var _ grain.IActor = (*PlayerActor)(nil)
+var _ grain.Actor = (*PlayerActor)(nil)
 
 type PlayerActor struct {
 	grain.BaseActor
@@ -19,12 +24,12 @@ type PlayerActor struct {
 }
 
 func (p *PlayerActor) Started() {
-	p.GetSystem().Subscribe(p.Self(), &testpb.Hello{})
+	p.System().Subscribe(p.Self(), &testpb.Hello{})
 	p.Logger().Info("Started")
 }
 
 func (p *PlayerActor) PreStop() {
-	p.GetSystem().Unsubscribe(p.Self(), &testpb.Hello{})
+	p.System().Unsubscribe(p.Self(), &testpb.Hello{})
 	p.Logger().Info("PreStop")
 }
 
@@ -42,20 +47,29 @@ func (p *PlayerActor) Receive(ctx grain.Context) {
 }
 
 func main() {
-	grain.InitLog("./test.log", slog.LevelInfo)
-	system := grain.NewSystem("pubsub_cluster", "0.0.1", []string{"127.0.0.1:2379"},
-		grain.WithConfigAskTimeout(time.Second*100),
-		grain.WithConfigKind("player", func() grain.IActor { return &PlayerActor{} }))
+	system, err := grain.NewSystem("pubsub_cluster", grain.WithLogger(grain.NewLogger("./test.log", slog.LevelInfo)),
+		grain.WithVersion("0.0.1"), grain.WithEtcdEndpoints("127.0.0.1:2379"),
+		grain.WithAskTimeout(time.Second*100),
+		grain.WithKind("player", func() grain.Actor { return &PlayerActor{} }))
+	if err != nil {
+		panic(err)
+	}
 	system.Logger().Warn("system starting")
-	system.Start()
+	if err = system.Start(context.Background()); err != nil {
+		panic(err)
+	}
 	system.Logger().Warn("system started successfully")
 	// create a cluster actor
-	_, err := grain.NoReentryAsk[*testpb.HelloReply](system.GetClusterActorRef("player", "cluster_player"), &testpb.HelloAsk{Name: "xxx"})
+	player, err := system.ClusterRef("player", "cluster_player")
+	if err != nil {
+		panic(err)
+	}
+	_, err = grain.Ask[*testpb.HelloReply](context.Background(), player, &testpb.HelloAsk{Name: "xxx"})
 	if err != nil {
 		panic(err)
 	}
 	//create a local actor
-	if _, err := system.SpawnNamed(func() grain.IActor { return &PlayerActor{} }, "local_player"); err != nil {
+	if _, err := system.SpawnNamed(func() grain.Actor { return &PlayerActor{} }, "local_player"); err != nil {
 		panic(err)
 	}
 
@@ -70,6 +84,14 @@ func main() {
 	}
 
 	//run wait
-	system.WaitStopSignal(nil, nil)
+	signals, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer cancel()
+	select {
+	case <-signals.Done():
+	case <-system.Done():
+	}
+	if err := system.Shutdown(context.Background()); err != nil {
+		panic(err)
+	}
 	system.Logger().Warn("system stopped successfully")
 }

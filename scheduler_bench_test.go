@@ -1,13 +1,15 @@
 package grain
 
 import (
+	"context"
 	"fmt"
-	"github.com/chenxyzl/grain/message"
 	"runtime"
 	"strconv"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/chenxyzl/grain/internal/message"
 )
 
 type dispatchBenchmarkActor struct {
@@ -29,7 +31,7 @@ func BenchmarkActorDispatch(b *testing.B) {
 		b.Run(fmt.Sprintf("batch=%d", batch), func(b *testing.B) {
 			sys := newTestSystemTB(b)
 			actor := &dispatchBenchmarkActor{completed: make(chan struct{}, 1)}
-			ref, err := sys.SpawnNamed(func() IActor { return actor }, "dispatch", WithOptsMailboxSize(128))
+			ref, err := sys.SpawnNamed(func() Actor { return actor }, "dispatch", WithMailboxSize(128))
 			if err != nil {
 				b.Fatal(err)
 			}
@@ -68,7 +70,7 @@ func (a *cycleBenchmarkActor) Receive(ctx Context) {
 	}
 	response, err := a.Ask[*message.Subscribe](a.target, &message.Subscribe{EventName: next})
 	if err != nil {
-		ctx.Reply(err)
+		ctx.ReplyError(err)
 	} else {
 		ctx.Reply(response)
 	}
@@ -76,11 +78,11 @@ func (a *cycleBenchmarkActor) Receive(ctx Context) {
 func BenchmarkActorReentrantCycle(b *testing.B) {
 	sys := newTestSystemTB(b)
 	a, c := &cycleBenchmarkActor{}, &cycleBenchmarkActor{middle: true}
-	first, err := sys.SpawnNamed(func() IActor { return a }, "first")
+	first, err := sys.SpawnNamed(func() Actor { return a }, "first")
 	if err != nil {
 		b.Fatal(err)
 	}
-	second, err := sys.SpawnNamed(func() IActor { return c }, "second")
+	second, err := sys.SpawnNamed(func() Actor { return c }, "second")
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -92,7 +94,7 @@ func BenchmarkActorReentrantCycle(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for b.Loop() {
-		if _, err := NoReentryAsk[*message.Subscribe](first, request); err != nil {
+		if _, err := Ask[*message.Subscribe](context.Background(), first, request); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -110,7 +112,7 @@ func BenchmarkIdleActorFootprint(b *testing.B) {
 		var started atomic.Int32
 		refs := make([]ActorRef, 0, actors)
 		for i := range actors {
-			ref, err := sys.SpawnNamed(func() IActor { return &footprintActor{started: &started} }, strconv.Itoa(i))
+			ref, err := sys.SpawnNamed(func() Actor { return &footprintActor{started: &started} }, strconv.Itoa(i))
 			if err != nil {
 				b.Fatal(err)
 			}
@@ -121,7 +123,7 @@ func BenchmarkIdleActorFootprint(b *testing.B) {
 			settled := started.Load() == actors
 			if settled {
 				for _, ref := range refs {
-					if !schedulerIdle(sys.registry.lookup(ref.GetId()).(*processorMailBox)) {
+					if !schedulerIdle(sys.registry.lookup(ref.ID()).(*processorMailBox)) {
 						settled = false
 						break
 					}

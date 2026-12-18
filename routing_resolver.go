@@ -13,8 +13,8 @@ type routingResolver struct {
 }
 type routingGeneration struct {
 	version int64
-	nodes   []tNodeState // immutable provider snapshot, paired with version
-	streams sync.Map     // destination address -> local stream ActorRef, never processor
+	nodes   []nodeState // immutable provider snapshot, paired with version
+	streams sync.Map    // destination address -> local stream ActorRef, never processor
 }
 type actorRouteCache struct {
 	entry atomic.Pointer[cachedActorRoute]
@@ -31,9 +31,9 @@ type resolvedRoute struct {
 }
 
 // A version read is only an invalidation hint. Published generations ALWAYS use
-// the version returned alongside GetNodes, which can lag the hint briefly.
-func (r *routingResolver) currentGeneration(provider iProvider) *routingGeneration {
-	version := provider.GetNodesVersion()
+// the version returned alongside nodeSnapshot, which can lag the hint briefly.
+func (r *routingResolver) currentGeneration(provider nodeDirectory) *routingGeneration {
+	version := provider.nodesVersion()
 	current := r.generation.Load()
 	if current != nil && current.version >= version {
 		return current
@@ -44,7 +44,7 @@ func (r *routingResolver) currentGeneration(provider iProvider) *routingGenerati
 	if current != nil && current.version >= version {
 		return current
 	}
-	nodes, snapshotVersion := provider.GetNodes()
+	nodes, snapshotVersion := provider.nodeSnapshot()
 	if current != nil && current.version >= snapshotVersion {
 		return current
 	}
@@ -55,11 +55,11 @@ func (r *routingResolver) currentGeneration(provider iProvider) *routingGenerati
 
 // resolve uses one generation for BOTH owner selection and transport lookup.
 // Local direct sends never need a provider lookup or a cache generation.
-func (r *routingResolver) resolve(sys *system, target ActorRef) resolvedRoute {
+func (r *routingResolver) resolve(sys *System, target ActorRef) resolvedRoute {
 	direct := target.isDirect()
 	var address string
 	if direct {
-		address = target.GetDirectAddr()
+		address = target.directAddress()
 		if address == sys.addr {
 			return resolvedRoute{address: address}
 		}
@@ -78,7 +78,7 @@ func (r *routingResolver) resolve(sys *system, target ActorRef) resolvedRoute {
 // Cache the complete route, not just its address. A warm actor reference can
 // skip the per-node sync.Map lookup; it retains only its stream identity, never
 // the generation, node snapshot, or live processor.
-func (r *routingResolver) resolveMiss(sys *system, generation *routingGeneration, target ActorRef, cache *actorRouteCache, direct bool, address string) resolvedRoute {
+func (r *routingResolver) resolveMiss(sys *System, generation *routingGeneration, target ActorRef, cache *actorRouteCache, direct bool, address string) resolvedRoute {
 	if cache != nil {
 		cache.mu.Lock()
 		defer cache.mu.Unlock()
@@ -92,7 +92,7 @@ func (r *routingResolver) resolveMiss(sys *system, generation *routingGeneration
 		if !target.isCluster() {
 			return resolvedRoute{}
 		}
-		route.address = sys.addrHash.CalcAddrByKind8Name(generation.nodes, target.GetKind(), target.GetName())
+		route.address = sys.addrHash.resolveAddress(generation.nodes, target.Kind(), target.Name())
 	}
 	if (direct || route.address != "") && route.address != sys.addr {
 		route.stream = generation.streamRef(sys, route.address)
@@ -106,7 +106,7 @@ func (r *routingResolver) resolveMiss(sys *system, generation *routingGeneration
 	}
 	return route
 }
-func (g *routingGeneration) streamRef(sys *system, address string) ActorRef {
+func (g *routingGeneration) streamRef(sys *System, address string) ActorRef {
 	if ref, ok := g.streams.Load(address); ok {
 		return ref.(ActorRef)
 	}

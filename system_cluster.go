@@ -1,16 +1,16 @@
 package grain
 
-func (x *system) clusterMemberChanged() {
-	clusterNodes, clusterProviderVersion := x.clusterProvider.GetNodes()
+func (x *System) clusterMemberChanged() {
+	clusterNodes, clusterProviderVersion := x.clusterProvider.nodeSnapshot()
 	x.Logger().Warn("cluster node changed", "clusterProviderVersion", clusterProviderVersion)
-	addr := x.getAddr()
+	addr := x.addr
 	// rangeIt invokes the callback outside the registry lock, so the hashing below is unlocked
-	x.registry.rangeIt(func(key string, v iProcess) {
+	x.registry.rangeIt(func(key string, v process) {
 		self := v.self()
 		if self.isDirect() {
 			return
 		}
-		newAddr := x.getAddrHash().CalcAddrByKind8Name(clusterNodes, self.GetKind(), self.GetName())
+		newAddr := x.addrHash.resolveAddress(clusterNodes, self.Kind(), self.Name())
 		if newAddr != "" && newAddr != addr {
 			// no longer owned by this node: stop it (a stateful actor persists in PreStop and
 			// reloads in Started on the new owner). v.poison(), not x.Poison(self): that would
@@ -21,25 +21,17 @@ func (x *system) clusterMemberChanged() {
 	})
 }
 
-func (x *system) ensureClusterKindActorExist(ref ActorRef) bool {
-	if ref == nil {
-		x.Logger().Warn("ignore ensure, actor ref is nil")
-		return false
-	}
-	// never activate once shutdown began: nothing would poison it, so PreStop never runs
-	if x.isDraining() {
-		x.Logger().Warn("ignore ensure, system is draining", "actor", ref)
-		return false
-	}
-	refKind := ref.GetKind()
-	kind, ok := x.config.kinds[refKind]
+func (x *System) activateClusterActor(ref ActorRef) (process, error) {
+	kind, ok := x.config.kinds[ref.Kind()]
 	if !ok {
-		return false
+		return nil, ErrActorNotFound
 	}
-	if x.registry.lookup(ref.GetId()) != nil {
-		return true
+	opts := newOpts(kind.producer, kind.opts...)
+	// A forwarded or scheduled reference may belong to another System.
+	// Keep the caller's reference intact and bind Self to the activating node.
+	if ref.ownerSystem() != x {
+		ref = newClusterActorRef(ref.Kind(), ref.Name(), x)
 	}
-	//idempotent spawn: concurrent callers must not hit a duplicate-id panic
-	opts := newOpts(kind.producer, append(kind.opts, withOptsClusterSelf(ref))...)
-	return getOrSpawnProcessor(x, opts) != nil
+	opts.selfRef, opts.kind = ref, ref.Kind()
+	return getOrSpawnProcessor(x, opts)
 }

@@ -2,10 +2,13 @@ package grain
 
 import (
 	"errors"
+	"fmt"
+	"strings"
 	"sync"
 	"testing"
+	"time"
 
-	"github.com/chenxyzl/grain/message"
+	"github.com/chenxyzl/grain/internal/message"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -13,10 +16,8 @@ import (
 // actor per peer), and proto.Marshal writes the generated struct's sizeCache. Run under -race.
 func TestConcurrentMarshalOfSharedSingletons(t *testing.T) {
 	for name, msg := range map[string]proto.Message{
-		"errActorNotFound": errActorNotFound,
-		"errAskNotRunning": errAskNotRunning,
-		"msgPoison":        msgPoison,
-		"msgInitialize":    msgInitialize,
+		"msgPoison":     msgPoison,
+		"msgInitialize": msgInitialize,
 	} {
 		t.Run(name, func(t *testing.T) {
 			var wg sync.WaitGroup
@@ -37,41 +38,23 @@ func TestConcurrentMarshalOfSharedSingletons(t *testing.T) {
 	}
 }
 
-// Read side: a failed Ask hands the same pointer to every waiting caller.
-func TestConcurrentReadOfSharedErrCode(t *testing.T) {
-	var wg sync.WaitGroup
-	for range 16 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for range 5000 {
-				_ = errActorNotFound.Error()
-				_ = errActorNotFound.GetCode()
-				_ = errActorNotFound.GetDes()
-			}
-		}()
+func TestAskErrorDoesNotExposeWireMessage(t *testing.T) {
+	ch := make(chan proto.Message, 1)
+	m := message.WithErrCode(message.CodeActorNotFound, "original")
+	ch <- m
+	_, err := awaitReply[proto.Message](t.Context(), ch, time.Second)
+	m.Des = "changed"
+	if !errors.Is(err, ErrActorNotFound) || !strings.Contains(err.Error(), "original") {
+		t.Fatal(err)
 	}
-	wg.Wait()
 }
 
-// The two ErrCode values that escape into user code must match their own code, and only their
-// own code, through errors.Is.
-func TestFrameworkSentinelsMatchTheirCodes(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		err  error
-		code message.Code
-	}{
-		{"errActorNotFound", errActorNotFound, message.CodeActorNotFound},
-		{"errAskNotRunning", errAskNotRunning, message.CodeAskNotRunning},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			if !errors.Is(tc.err, tc.code) {
-				t.Errorf("errors.Is(%s, %v) = false, want true", tc.name, tc.code)
-			}
-			if errors.Is(tc.err, message.CodeErr) {
-				t.Errorf("%s must not match the generic CodeErr", tc.name)
-			}
-		})
+func TestFrameworkErrorRoundTrip(t *testing.T) {
+	for _, entry := range replyCodes {
+		err := fmt.Errorf("wrapped: %w", entry.cause)
+		got := decodeReplyError(encodeReplyError(err))
+		if !errors.Is(got, entry.cause) || got.Error() != err.Error() {
+			t.Fatalf("round trip: %v", got)
+		}
 	}
 }

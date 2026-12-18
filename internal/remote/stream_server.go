@@ -7,8 +7,8 @@ import (
 	"log/slog"
 	"net"
 
-	"github.com/chenxyzl/grain/al/gonet"
-	"github.com/chenxyzl/grain/ghelper"
+	"github.com/chenxyzl/grain/internal/ghelper"
+	"github.com/chenxyzl/grain/internal/gonet"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -18,6 +18,7 @@ import (
 type iRpcReceiver func(envelope *Envelope)
 
 type RpcService struct {
+	workerDone   chan struct{}
 	iRpcReceiver iRpcReceiver
 	// onFatal reports a Serve failure to the owner. Serve runs on its own goroutine with nothing
 	// above it to recover, so the alternative was panic() — which kills the process instead of
@@ -97,7 +98,10 @@ func (x *RpcService) Start() error {
 	gs := grpc.NewServer()
 	x.gs = gs
 	RegisterRemotingServer(gs, x)
+	x.workerDone = make(chan struct{})
 	go func() {
+		defer close(x.workerDone)
+
 		// ErrServerStopped just means Stop() landed before Serve(); not a failure.
 		err := gs.Serve(lis)
 		if err == nil || errors.Is(err, grpc.ErrServerStopped) || err == io.EOF {
@@ -135,22 +139,15 @@ func (x *RpcService) advertiseHost() string {
 
 func (x *RpcService) Stop() error {
 	if x.gs != nil {
+		defer func() {
+			if x.workerDone != nil {
+				<-x.workerDone
+			}
+		}()
 		x.gs.Stop()
 		x.gs = nil
 		x.Logger().Info("RpcService Stopped ...")
-		//c := make(chan bool, 1)
-		//go func() {
-		//	x.gs.GracefulStop()
-		//	c <- true
-		//}()
-		//
-		//select {
-		//case <-c:
-		//	x.Logger().Info("RpcService Stopped ...")
-		//case <-time.After(time.Second * 10):
-		//	x.gs.Stop()
-		//	x.Logger().Info("RpcService Stopped Timeout", "err", "timeout")
-		//}
+
 	}
 	return nil
 }

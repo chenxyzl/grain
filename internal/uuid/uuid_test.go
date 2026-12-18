@@ -6,8 +6,8 @@ import (
 )
 
 func TestGenerate(t *testing.T) {
-	_ = Init(1000)
-	v := Generate()
+	ids, _ := NewUUID(1000)
+	v := ids.Generate()
 	v1 := ParseSortVal(v)
 	v2 := ParseNode(v)
 	v3 := ParseStep(v)

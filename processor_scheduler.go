@@ -26,6 +26,7 @@ type mailboxScheduler struct {
 
 func (s *mailboxScheduler) initialize(p *processorMailBox) {
 	s.processor = p
+	s.executionGate.owner = p
 	s.executionGate.initialize()
 }
 func (s *mailboxScheduler) schedule() {

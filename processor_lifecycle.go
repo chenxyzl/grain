@@ -34,7 +34,7 @@ func (l *actorLifecycleState) start(call *execution) {
 		}
 	}()
 	if p.registerToCluster != nil {
-		if err := p.registerToCluster(p.system.getProvider(), p.system.getConfig(), p.self()); err != nil {
+		if err := p.registerToCluster(p.system.clusterProvider, p.system.config, p.self()); err != nil {
 			p.system.Logger().Error("register to cluster failed, stop self", "id", p.self(), "err", err)
 			return
 		}
@@ -52,26 +52,29 @@ func (l *actorLifecycleState) stop(call *execution) {
 	runPreStop := l.lifecycleState == actorStarted
 	l.lifecycleState = actorStopping
 	call.callKind = callStop
-	// Close admission before running cleanup. A racing Push is either retained
-	// for dead-lettering below or refused immediately; no accepted message vanishes.
-	p.mailbox.Close()
+	// Failed startup can bypass poison. Unregister last: removal signals
+	// completion to shutdown and permits a replacement with the same ID.
+	p.closeAdmission()
 	defer func() {
 		l.lifecycleState = actorStopped
 		call.scheduler.drainStatus.Store(int32(drainStopped))
-		p.system.getRegistry().remove(p.self().GetId(), p)
+		p.system.registry.remove(p.self().ID(), p)
+	}()
+	defer func() {
+		if l.clusterRegistrationOwned && p.unRegisterFromCluster != nil {
+			if err := p.unRegisterFromCluster(p.system.clusterProvider, p.system.config, p.self()); err != nil {
+				p.system.Logger().Warn("unregister from cluster failed, stale routing entry may remain", "id", p.self(), "err", err)
+			}
+		}
+	}()
+	// Reject queued requests while the activation still owns its registration.
+	defer func() {
 		for {
 			ctx, ok := p.mailbox.Pop()
 			if !ok {
 				break
 			}
 			p.toDeadLetter(ctx, DeadLetterReasonStopped)
-		}
-	}()
-	defer func() {
-		if l.clusterRegistrationOwned && p.unRegisterFromCluster != nil {
-			if err := p.unRegisterFromCluster(p.system.getProvider(), p.system.getConfig(), p.self()); err != nil {
-				p.system.Logger().Warn("unregister from cluster failed, stale routing entry may remain", "id", p.self(), "err", err)
-			}
 		}
 	}()
 	if runPreStop {

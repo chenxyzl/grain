@@ -1,7 +1,8 @@
 package grain
 
 import (
-	"github.com/chenxyzl/grain/remote"
+	"github.com/chenxyzl/grain/internal/message"
+	"github.com/chenxyzl/grain/internal/remote"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/reflect/protoregistry"
@@ -12,7 +13,7 @@ import (
 // unmarshalling, so a hostile envelope costs one comparison.
 var msgNameInitialize = string(proto.MessageName(msgInitialize))
 
-func (x *system) RecvEnvelope(envelope *remote.Envelope) {
+func (x *System) recvEnvelope(envelope *remote.Envelope) {
 	// Entry point for data from another node, so treat it as untrusted: nil-safe getters only,
 	// and reject nil rather than panic on the grpc handler goroutine, which has no recover.
 	if envelope == nil {
@@ -51,6 +52,19 @@ func (x *system) RecvEnvelope(envelope *remote.Envelope) {
 	if s := envelope.GetSender(); s != "" {
 		sender = newActorRefFromAID(s, x)
 	}
-	var target = newActorRefFromAID(envelope.GetTarget(), x)
+	target := newActorRefFromAID(envelope.GetTarget(), x)
+	if x.isStopping() {
+		// No forwarding or activation during teardown. Replies can still race
+		// the shutdown wakeup. A remote rejection needs an existing return stream.
+		if target.isAsk() && target.isDirect() && target.directAddress() == x.addr {
+			x.pending.deliverReply(target.askSnId(), bodyMsg)
+			return
+		}
+		if sender != nil && sender.isDirect() && sender.isAsk() && !target.isAsk() {
+			sender.Tell(message.WithErrCode(message.CodeSystemStopping, "actor system is stopping"))
+		}
+		x.emitDeadLetter(DeadLetter{Target: target, Sender: sender, Message: bodyMsg, MsgSnId: envelope.GetMsgSnId(), Reason: DeadLetterReasonStopped})
+		return
+	}
 	x.tellWithSender(target, bodyMsg, sender, envelope.GetMsgSnId())
 }

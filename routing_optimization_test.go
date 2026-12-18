@@ -5,28 +5,28 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/chenxyzl/grain/message"
+	"github.com/chenxyzl/grain/internal/message"
 	"google.golang.org/protobuf/proto"
 )
 
 type routingNodeSnapshot struct {
 	version int64
-	nodes   []tNodeState
+	nodes   []nodeState
 }
 type changingRoutingProvider struct {
-	iProvider
+	clusterProvider
 	snapshot atomic.Pointer[routingNodeSnapshot]
 }
 
-func (p *changingRoutingProvider) GetNodesVersion() int64 { return p.snapshot.Load().version }
-func (p *changingRoutingProvider) GetNodes() ([]tNodeState, int64) {
+func (p *changingRoutingProvider) nodesVersion() int64 { return p.snapshot.Load().version }
+func (p *changingRoutingProvider) nodeSnapshot() ([]nodeState, int64) {
 	s := p.snapshot.Load()
 	return s.nodes, s.version
 }
 func (p *changingRoutingProvider) set(version int64, address string) {
-	var nodes []tNodeState
+	var nodes []nodeState
 	if address != "" {
-		nodes = []tNodeState{{NodeId: uint64(version), Address: address, Kinds: []string{"player"}}}
+		nodes = []nodeState{{NodeId: uint64(version), Address: address, Kinds: []string{"player"}}}
 	}
 	p.snapshot.Store(&routingNodeSnapshot{version, nodes})
 }
@@ -37,14 +37,14 @@ type routingCaptureProcess struct {
 	sent chan Context
 }
 
-func (p *routingCaptureProcess) self() ActorRef   { return p.ref }
-func (*routingCaptureProcess) opts() *tOpts       { return nil }
-func (*routingCaptureProcess) init()              {}
-func (*routingCaptureProcess) poison()            {}
-func (p *routingCaptureProcess) send(ctx Context) { p.sent <- ctx }
-func captureRoute(sys *system, ref ActorRef) *routingCaptureProcess {
+func (p *routingCaptureProcess) self() ActorRef    { return p.ref }
+func (*routingCaptureProcess) opts() *actorOptions { return nil }
+func (*routingCaptureProcess) init()               {}
+func (*routingCaptureProcess) poison()             {}
+func (p *routingCaptureProcess) send(ctx Context)  { p.sent <- ctx }
+func captureRoute(sys *System, ref ActorRef) *routingCaptureProcess {
 	p := &routingCaptureProcess{ref: ref, sent: make(chan Context, 8)}
-	sys.registry.processes.Set(ref.GetId(), p)
+	sys.registry.processes.Set(ref.ID(), p)
 	return p
 }
 
@@ -79,7 +79,7 @@ func TestStreamReferenceCacheFollowsClusterOwnerChanges(t *testing.T) {
 	if len(b.sent) != 0 {
 		t.Fatal("local delivery used previous remote stream")
 	}
-	sys.registry.remove(local.ref.GetId(), local)
+	sys.registry.remove(local.ref.ID(), local)
 	provider.set(4, "")
 	dead := make(chan DeadLetter, 1)
 	sys.config.deadLetterHandler = func(dl DeadLetter) { dead <- dl }
@@ -104,7 +104,7 @@ func TestStreamReferenceCacheResolvesReplacementProcessor(t *testing.T) {
 	target := newDirectActorRef("player", "one", peer, sys)
 	target.Tell(&message.Subscribe{})
 	receiveTestValue(t, old.sent)
-	sys.registry.remove(ref.GetId(), old)
+	sys.registry.remove(ref.ID(), old)
 	replacement := captureRoute(sys, newDirectActorRef(defaultWriteStreamKind, peer, sys.addr, sys))
 	target.Tell(&message.Subscribe{})
 	receiveTestValue(t, replacement.sent)
@@ -126,7 +126,7 @@ func TestStreamReferenceCacheConcurrentMembershipChanges(t *testing.T) {
 		workers.Go(func() {
 			for range 100 {
 				ref := resolveTestStream(sys, "peer:9000")
-				if ref.GetName() != "peer:9000" || ref.GetDirectAddr() != sys.addr {
+				if ref.Name() != "peer:9000" || ref.directAddress() != sys.addr {
 					t.Error("invalid stream identity")
 				}
 			}
@@ -164,7 +164,7 @@ func TestReplyFastPathPreservesRouting(t *testing.T) {
 		waiter := sys.registerAsk(id)
 		ctx := newContext(actor, newReplyRef(id, sys.addr, sys), nil, id, sys)
 		ctx.Reply(response)
-		if receiveTestValue(t, waiter) != response || sys.pending.Has(id) {
+		if receiveTestValue(t, waiter) != response || sys.pending.replies.Has(id) {
 			t.Fatal("local reply was not delivered and removed")
 		}
 		ctx.Reply(response) // duplicate must not fill the completed waiter again
@@ -177,7 +177,7 @@ func TestReplyFastPathPreservesRouting(t *testing.T) {
 		ref := newReplyRef(123, sys.addr, sys)
 		newContext(actor, ref, nil, 123, sender).Reply(response)
 		got := receiveTestValue(t, sender.got)
-		if got.Target() != ref || got.Sender() != actor || got.Message() != response || got.GetMsgSnId() != 123 {
+		if got.Target() != ref || got.Sender() != actor || got.Message() != response || got.MessageID() != 123 {
 			t.Fatal("custom sender bypassed or reply metadata changed")
 		}
 	})
@@ -186,7 +186,7 @@ func TestReplyFastPathPreservesRouting(t *testing.T) {
 		origin.addr = "origin:9000"
 		id := origin.nextSnId()
 		waiter := origin.registerAsk(id)
-		defer origin.cancelAsk(id)
+		defer origin.pending.cancelAsk(id)
 		stream := captureRoute(sys, newDirectActorRef(defaultWriteStreamKind, origin.addr, sys.addr, sys))
 		reply := newReplyRef(id, origin.addr, origin)
 		newContext(actor, reply, nil, id, sys).Reply(response)
@@ -197,7 +197,7 @@ func TestReplyFastPathPreservesRouting(t *testing.T) {
 	})
 }
 
-func resolveTestStream(sys *system, peer string) ActorRef {
+func resolveTestStream(sys *System, peer string) ActorRef {
 	return sys.routing.resolve(sys, newDirectActorRef("player", "test", peer, sys)).stream
 }
 
@@ -208,7 +208,7 @@ type laggingRoutingProvider struct {
 	announced atomic.Int64
 }
 
-func (p *laggingRoutingProvider) GetNodesVersion() int64 { return p.announced.Load() }
+func (p *laggingRoutingProvider) nodesVersion() int64 { return p.announced.Load() }
 
 func TestRoutingResolverWaitsForMatchingSnapshotVersion(t *testing.T) {
 	sys := newTestSystem(t)
@@ -218,7 +218,7 @@ func TestRoutingResolverWaitsForMatchingSnapshotVersion(t *testing.T) {
 	sys.clusterProvider = provider
 	target := newClusterActorRef("player", "moving", sys)
 	first := sys.routing.resolve(sys, target)
-	if first.address != "peer-a:9000" || first.stream.GetName() != first.address {
+	if first.address != "peer-a:9000" || first.stream.Name() != first.address {
 		t.Fatal("inconsistent old route")
 	}
 	if sys.routing.generation.Load().version != 1 || target.routeCache().entry.Load().version != 1 {
@@ -226,7 +226,7 @@ func TestRoutingResolverWaitsForMatchingSnapshotVersion(t *testing.T) {
 	}
 	provider.set(2, "peer-b:9000") // hint remains 2: this MUST still cause a refresh
 	next := sys.routing.resolve(sys, target)
-	if next.address != "peer-b:9000" || next.stream.GetName() != next.address {
+	if next.address != "peer-b:9000" || next.stream.Name() != next.address {
 		t.Fatal("cached old address after matching snapshot became available")
 	}
 	if sys.routing.generation.Load().version != 2 {
@@ -246,7 +246,7 @@ func TestRoutingResolverOldSnapshotCannotOverwriteNewOwner(t *testing.T) {
 	// Complete a resolution that captured its generation before the update.
 	staleRoute := sys.routing.resolveMiss(sys, old, target, target.routeCache(), false, "")
 	stale := staleRoute.address
-	if stale != "peer-a:9000" || old.streamRef(sys, stale).GetName() != stale {
+	if stale != "peer-a:9000" || old.streamRef(sys, stale).Name() != stale {
 		t.Fatal("old send mixed generations")
 	}
 	if cached := target.routeCache().entry.Load(); cached.version != 2 || cached.address != current.address {
@@ -281,7 +281,7 @@ func TestRoutingResolverDirectAddressSurvivesMembershipChange(t *testing.T) {
 	for _, version := range []int64{1, 2, 3} {
 		provider.set(version, "owner-b:9000")
 		route := sys.routing.resolve(sys, ref)
-		if route.address != "explicit:9000" || route.stream.GetName() != route.address {
+		if route.address != "explicit:9000" || route.stream.Name() != route.address {
 			t.Fatal("direct address was changed by cluster ownership")
 		}
 	}
@@ -304,7 +304,7 @@ func TestRoutingResolverSharedReferenceDuringMembershipChange(t *testing.T) {
 		workers.Go(func() {
 			for range 200 {
 				route := sys.routing.resolve(sys, target)
-				if route.stream == nil || route.stream.GetName() != route.address {
+				if route.stream == nil || route.stream.Name() != route.address {
 					t.Error("cached stream and destination came from different generations")
 				}
 			}
@@ -321,7 +321,9 @@ func TestRoutingResolverSharedReferenceDuringMembershipChange(t *testing.T) {
 	})
 	workers.Wait()
 	route := sys.routing.resolve(sys, target)
-	if route.address != "peer-b:9000" || route.stream.GetName() != route.address || target.routeCache().entry.Load().version != 100 {
+	if route.address != "peer-b:9000" || route.stream.Name() != route.address || target.routeCache().entry.Load().version != 100 {
 		t.Fatal("shared route did not converge to final membership")
 	}
 }
+
+func (*routingCaptureProcess) interruptDrain() {}

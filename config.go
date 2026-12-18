@@ -1,24 +1,25 @@
 package grain
 
 import (
+	"errors"
 	"log/slog"
+	"slices"
 	"strconv"
-	"sync/atomic"
 	"time"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 )
 
-type ConfigOptFunc func(*config)
+type Option func(*config) error
 
 const (
 	defaultAskTimeout = time.Second * 3
-	//defaultStopWaitTimeSecond bounds EACH of the two shutdown drain phases. Comfortably above
+	//defaultShutdownTimeout bounds EACH of the two shutdown drain phases. Comfortably above
 	//defaultAskTimeout on purpose: an actor suspended in an Ask has to come back before it can run
 	//PreStop. It is a ceiling, not a cost — the loop returns as soon as the registry empties — and
 	//exceeding it is expensive, because the node then declines to revoke its etcd lease.
-	defaultStopWaitTimeSecond = 10
+	defaultShutdownTimeout = 10 * time.Second
 	//defaultEtcdDialTimeout bounds the initial clientv3 connect and the lease Revoke on shutdown.
 	defaultEtcdDialTimeout    = time.Second * 10
 	defaultEtcdRequestTimeout = time.Second * 3
@@ -40,7 +41,7 @@ const (
 	eventStreamWatchName = "event_stream"
 )
 
-type tNodeState struct {
+type nodeState struct {
 	NodeId  uint64
 	Address string
 	Version string
@@ -49,61 +50,61 @@ type tNodeState struct {
 }
 
 type config struct {
-	running            int32
 	clusterName        string
 	version            string
 	clusterUrls        []string
 	askTimeout         time.Duration
-	stopWaitTimeSecond int
+	shutdownTimeout    time.Duration
 	etcdDialTimeout    time.Duration
 	etcdRequestTimeout time.Duration
 	etcdLeaseTTLSecond int64
 	grpcListenAddr     string
 	dialOptions        []grpc.DialOption
 	callOptions        []grpc.CallOption
-	kinds              map[string]tKind
-	state              tNodeState
+	kinds              map[string]kindConfig
+	state              nodeState
 	deadLetterHandler  DeadLetterHandler
 	//logger, when non-nil, is what the system derives its loggers from instead of slog.Default().
 	logger *slog.Logger
 }
 
-func newConfig(clusterName string, version string, clusterUrls []string, opts ...ConfigOptFunc) *config {
+func buildConfig(clusterName string, opts ...Option) (*config, error) {
 	conf := &config{
-		clusterName:        clusterName,
-		version:            version,
-		clusterUrls:        clusterUrls,
+		clusterName: clusterName,
+
 		askTimeout:         defaultAskTimeout,
-		stopWaitTimeSecond: defaultStopWaitTimeSecond,
+		shutdownTimeout:    defaultShutdownTimeout,
 		etcdDialTimeout:    defaultEtcdDialTimeout,
 		etcdRequestTimeout: defaultEtcdRequestTimeout,
 		etcdLeaseTTLSecond: defaultEtcdLeaseTTLSecond,
 		grpcListenAddr:     defaultGrpcListenAddr,
-		kinds:              make(map[string]tKind),
+		kinds:              make(map[string]kindConfig),
 		dialOptions:        []grpc.DialOption{grpc.WithTransportCredentials(insecure.NewCredentials())},
 	}
 	for _, f := range opts {
-		f(conf)
+		if f == nil {
+			return nil, errors.New("grain: nil option")
+		}
+		if err := f(conf); err != nil {
+			return nil, err
+		}
 	}
-	return conf
+	return conf, nil
 }
 
 // init after register
-func (x *config) init(addr string, nodeId uint64) tNodeState {
-	x.state = tNodeState{NodeId: nodeId, Address: addr, Time: time.Now().Format(time.DateTime), Version: x.version, Kinds: x.getKinds()}
+func (x *config) init(addr string, nodeId uint64) nodeState {
+	x.state = nodeState{NodeId: nodeId, Address: addr, Time: time.Now().Format(time.DateTime), Version: x.version, Kinds: x.getKinds()}
 	return x.state
 }
 
-func (x *config) markRunning() {
-	if !atomic.CompareAndSwapInt32(&x.running, 0, 1) {
-		panic("already running")
-	}
+func WithVersion(version string) Option {
+	return func(c *config) error { c.version = version; return nil }
 }
 
-func (x *config) mustNotRunning() {
-	if atomic.LoadInt32(&x.running) != 0 {
-		panic("already running")
-	}
+func WithEtcdEndpoints(endpoints ...string) Option {
+	urls := slices.Clone(endpoints)
+	return func(c *config) error { c.clusterUrls = urls; return nil }
 }
 
 func (x *config) getKinds() []string {
@@ -134,7 +135,7 @@ func (x *config) getEventStreamWatchPath() string {
 	return "/" + x.clusterName + "/" + eventStreamWatchName + "/"
 }
 func (x *config) getActorRegisterName(ref ActorRef) string {
-	return "/" + x.clusterName + "/" + ref.GetId()
+	return "/" + x.clusterName + "/" + ref.ID()
 }
 func (x *config) getClusterUrls() []string {
 	return x.clusterUrls

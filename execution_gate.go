@@ -10,6 +10,7 @@ import (
 // scheduler and bound to BaseActor before publication; it must not be copied.
 // Only the permit holder may access executingCall without an identity check.
 type executionGate struct {
+	owner            *processorMailBox
 	executionPermit  chan struct{}
 	executionOwnerID atomic.Uint64 // zero means no published authority
 	executingCall    *execution

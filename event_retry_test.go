@@ -7,8 +7,7 @@ import (
 	"testing"
 	"time"
 
-	internalmsg "github.com/chenxyzl/grain/internal/message"
-	"github.com/chenxyzl/grain/message"
+	"github.com/chenxyzl/grain/internal/message"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -39,14 +38,14 @@ func TestEventRegistrationRetriesWithoutAnotherSubscribe(t *testing.T) {
 	sys := newTestSystem(t)
 	sys.logger.Store(discardLogger())
 	provider := &retryEventProvider{}
-	es := newEventStream(1, provider, sys.config.getEventStreamWatchPath()).(*eventStream)
-	ref, err := sys.SpawnNamed(func() IActor { return es }, "events")
+	es := newEventStream(1, provider, sys.config.getEventStreamWatchPath())
+	ref, err := sys.SpawnNamed(func() Actor { return es }, "events")
 	if err != nil {
 		t.Fatal(err)
 	}
 	sys.eventStream = ref
 	defer sys.Poison(ref)
-	sub, err := sys.SpawnNamed(func() IActor { return &schedulerTestActor{} }, "subscriber")
+	sub, err := sys.SpawnNamed(func() Actor { return &schedulerTestActor{} }, "subscriber")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -66,15 +65,15 @@ func TestEventRetryUsesCurrentSubscriptionState(t *testing.T) {
 	sys := newTestSystem(t)
 	sys.logger.Store(discardLogger())
 	provider := &retryEventProvider{}
-	es := newEventStream(1, provider, sys.config.getEventStreamWatchPath()).(*eventStream)
-	proc := buildProcessor(sys, newOpts(func() IActor { return es }, withOptsDirectSelf("events", sys.addr, sys)))
-	sys.registry.register(proc.self().GetId(), proc)
+	es := newEventStream(1, provider, sys.config.getEventStreamWatchPath())
+	proc := buildProcessor(sys, newOpts(func() Actor { return es }, withOptsDirectSelf("events", sys.addr, sys)))
+	sys.registry.register(proc.self().ID(), proc)
 	// Run transitions directly; any timer tick stays queued until the test finishes.
 	proc.scheduler.drainStatus.Store(int32(drainRunning))
 	defer es.PreStop()
 	subscriber := newDirectActorRef(defaultLocalKind, "subscriber", sys.addr, sys)
-	subscribe := &message.Subscribe{ActorId: subscriber.GetId(), EventName: "event"}
-	unsubscribe := &message.Unsubscribe{ActorId: subscriber.GetId(), EventName: "event"}
+	subscribe := &message.Subscribe{ActorId: subscriber.ID(), EventName: "event"}
+	unsubscribe := &message.Unsubscribe{ActorId: subscriber.ID(), EventName: "event"}
 	es.subscribe(nil, subscribe)     // Put fails, retry scheduled
 	es.unsubscribe(nil, unsubscribe) // Delete fails, desired state becomes absent
 	es.retryRegistrations()
@@ -114,12 +113,13 @@ func (p *blockedRetryProvider) registerEventStream(string, string) error {
 
 func TestSlowEventRetryDoesNotAccumulateAndShutdownStopsRetry(t *testing.T) {
 	sys := newTestSystem(t)
+	sys.clusterProvider = &leaseRecorder{}
 	sys.logger.Store(discardLogger())
 	provider := &blockedRetryProvider{entered: make(chan struct{}), release: make(chan struct{})}
 	unblock := sync.OnceFunc(func() { close(provider.release) })
 	defer unblock()
-	es := newEventStream(1, provider, sys.config.getEventStreamWatchPath()).(*eventStream)
-	ref, err := sys.SpawnNamed(func() IActor { return es }, "slow-retry")
+	es := newEventStream(1, provider, sys.config.getEventStreamWatchPath())
+	ref, err := sys.SpawnNamed(func() Actor { return es }, "slow-retry")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -130,13 +130,13 @@ func TestSlowEventRetryDoesNotAccumulateAndShutdownStopsRetry(t *testing.T) {
 	receiveTestValue(t, provider.entered)
 	// Keep the retry RPC in progress across two further timer ticks.
 	time.Sleep(2200 * time.Millisecond)
-	proc := sys.registry.lookup(ref.GetId()).(*processorMailBox)
+	proc := sys.registry.lookup(ref.ID()).(*processorMailBox)
 	if queued := proc.mailbox.Len(); queued != 0 {
 		t.Fatalf("slow retry accumulated %d messages", queued)
 	}
 	stopped := make(chan bool, 1)
-	go func() { stopped <- sys.stopActors() }()
-	waitFor(t, sys.isDraining, "shutdown admission to close")
+	go func() { stopped <- sys.Shutdown(t.Context()) == nil }()
+	waitFor(t, sys.isStopping, "shutdown admission to close")
 	unblock()
 	if !receiveTestValue(t, stopped) {
 		t.Fatal("retry kept the event stream alive during shutdown")
@@ -150,13 +150,13 @@ func TestEventRetryRecoversFromFullMailbox(t *testing.T) {
 	sys := newTestSystem(t)
 	sys.logger.Store(discardLogger())
 	provider := &retryEventProvider{}
-	es := newEventStream(1, provider, sys.config.getEventStreamWatchPath()).(*eventStream)
-	proc := buildProcessor(sys, newOpts(func() IActor { return es }, withOptsDirectSelf("full-retry", sys.addr, sys), WithOptsMailboxSize(1), WithOptsMailboxMaxSize(1)))
-	sys.registry.register(proc.self().GetId(), proc)
+	es := newEventStream(1, provider, sys.config.getEventStreamWatchPath())
+	proc := buildProcessor(sys, newOpts(func() Actor { return es }, withOptsDirectSelf("full-retry", sys.addr, sys), WithMailboxSize(1), WithMailboxMaxSize(1)))
+	sys.registry.register(proc.self().ID(), proc)
 	proc.scheduler.drainStatus.Store(int32(drainRunning)) // leave Initialize filling the mailbox
 	defer es.PreStop()
 	sub := newDirectActorRef(defaultLocalKind, "subscriber", sys.addr, sys)
-	es.subscribe(nil, &message.Subscribe{ActorId: sub.GetId(), EventName: "event"})
+	es.subscribe(nil, &message.Subscribe{ActorId: sub.ID(), EventName: "event"})
 	time.Sleep(1200 * time.Millisecond) // first timer tick cannot enter
 	if es.retryPending.Load() {
 		t.Fatal("overflow left retry marked pending")
@@ -164,7 +164,7 @@ func TestEventRetryRecoversFromFullMailbox(t *testing.T) {
 	proc.mailbox.Pop()
 	waitFor(t, func() bool { return proc.mailbox.Len() == 1 }, "retry admission after capacity becomes available")
 	ctx, _ := proc.mailbox.Pop()
-	if _, ok := ctx.Message().(*internalmsg.RetryEventRegistrations); !ok {
+	if _, ok := ctx.Message().(*message.RetryEventRegistrations); !ok {
 		t.Fatal("expected retry tick")
 	}
 	es.Receive(ctx)
@@ -200,13 +200,13 @@ func (p *uncertainEventProvider) unregisterEventStream(key string) error {
 	return p.eventStreamProvider.unregisterEventStream(key)
 }
 
-func newSerialEventStream(t *testing.T, provider iProvider) (*system, *eventStream) {
+func newSerialEventStream(t *testing.T, provider clusterProvider) (*System, *eventStream) {
 	t.Helper()
 	sys := newTestSystem(t)
 	sys.logger.Store(discardLogger())
-	es := newEventStream(1, provider, sys.config.getEventStreamWatchPath()).(*eventStream)
-	proc := buildProcessor(sys, newOpts(func() IActor { return es }, withOptsDirectSelf("serial-events", sys.addr, sys)))
-	sys.registry.register(proc.self().GetId(), proc)
+	es := newEventStream(1, provider, sys.config.getEventStreamWatchPath())
+	proc := buildProcessor(sys, newOpts(func() Actor { return es }, withOptsDirectSelf("serial-events", sys.addr, sys)))
+	sys.registry.register(proc.self().ID(), proc)
 	// Run actor transitions synchronously. Timer callbacks can only enqueue.
 	proc.scheduler.drainStatus.Store(int32(drainRunning))
 	t.Cleanup(es.PreStop)
@@ -225,7 +225,7 @@ func TestUnsubscribeReplacesFailedRegistrationWithDeletion(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			provider := &uncertainEventProvider{applyPut: tc.putCommitted, failDelete: tc.deleteFails}
 			sys, es := newSerialEventStream(t, provider)
-			id := newDirectActorRef(defaultLocalKind, "subscriber", sys.addr, sys).GetId()
+			id := newDirectActorRef(defaultLocalKind, "subscriber", sys.addr, sys).ID()
 			es.subscribe(nil, &message.Subscribe{ActorId: id, EventName: "event"})
 			if len(es.pendingEventSync) != 1 {
 				t.Fatal("failed registration was not tracked")
@@ -262,8 +262,8 @@ func TestUnsubscribeReplacesFailedRegistrationWithDeletion(t *testing.T) {
 func TestUnsubscribeKeepsRegistrationRetryForRemainingSubscriber(t *testing.T) {
 	provider := &retryEventProvider{}
 	sys, es := newSerialEventStream(t, provider)
-	first := newDirectActorRef(defaultLocalKind, "first", sys.addr, sys).GetId()
-	second := newDirectActorRef(defaultLocalKind, "second", sys.addr, sys).GetId()
+	first := newDirectActorRef(defaultLocalKind, "first", sys.addr, sys).ID()
+	second := newDirectActorRef(defaultLocalKind, "second", sys.addr, sys).ID()
 	es.subscribe(nil, &message.Subscribe{ActorId: first, EventName: "event"})
 	es.subscribe(nil, &message.Subscribe{ActorId: second, EventName: "event"})
 	es.unsubscribe(nil, &message.Unsubscribe{ActorId: first, EventName: "event"})

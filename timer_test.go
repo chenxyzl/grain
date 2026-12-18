@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/chenxyzl/grain/message"
+	"github.com/chenxyzl/grain/internal/message"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -72,7 +72,7 @@ func (a *collector) Receive(ctx Context) {
 	}
 }
 
-// Pins the aliasing IScheduler documents: every tick delivers the identical pointer, shared
+// Pins the aliasing Scheduler documents: every tick delivers the identical pointer, shared
 // with the caller. If a per-tick copy is introduced this fails, and the docs must change too.
 func TestScheduleRepeatedDeliversTheSameInstance(t *testing.T) {
 	sys := newFakeSys()
@@ -81,7 +81,10 @@ func TestScheduleRepeatedDeliversTheSameInstance(t *testing.T) {
 	p.init()
 
 	msg := &message.Subscribe{EventName: "tick"}
-	cancel := newTimerSchedule(sys).sendRepeatedly(p.self(), time.Millisecond, 5*time.Millisecond, msg)
+	cancel, err := sys.ScheduleRepeated(p.self(), time.Millisecond, 5*time.Millisecond, msg)
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer cancel()
 
 	for i := range 3 {
@@ -90,7 +93,7 @@ func TestScheduleRepeatedDeliversTheSameInstance(t *testing.T) {
 			// pointer identity, not proto.Equal: the point is that it is not a copy
 			if got != proto.Message(msg) {
 				t.Fatalf("tick %d delivered a different instance (%p) than the one scheduled (%p); "+
-					"if this is now a per-tick copy, IScheduler's aliasing warning is stale",
+					"if this is now a per-tick copy, Scheduler's aliasing warning is stale",
 					i, got, msg)
 			}
 		case <-time.After(3 * time.Second):

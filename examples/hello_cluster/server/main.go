@@ -1,20 +1,38 @@
 package main
 
 import (
-	"examples/share_actor"
+	"context"
 	"log/slog"
+	"os"
+	"os/signal"
+	"syscall"
+
+	"examples/share_actor"
 
 	"github.com/chenxyzl/grain"
 )
 
 func main() {
-	grain.InitLog("./test.log", slog.LevelInfo)
-	system := grain.NewSystem("hello_cluster", "0.0.1", []string{"127.0.0.1:2379"},
-		grain.WithConfigKind("player", func() grain.IActor { return &share_actor.HelloActor{} }))
+	system, err := grain.NewSystem("hello_cluster", grain.WithLogger(grain.NewLogger("./test.log", slog.LevelInfo)),
+		grain.WithVersion("0.0.1"), grain.WithEtcdEndpoints("127.0.0.1:2379"),
+		grain.WithKind("player", func() grain.Actor { return &share_actor.HelloActor{} }))
+	if err != nil {
+		panic(err)
+	}
 	system.Logger().Warn("system starting")
-	system.Start()
+	if err = system.Start(context.Background()); err != nil {
+		panic(err)
+	}
 	system.Logger().Warn("system started successfully")
 	//wait ctrl+c
-	system.WaitStopSignal(nil, nil)
+	signals, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer cancel()
+	select {
+	case <-signals.Done():
+	case <-system.Done():
+	}
+	if err := system.Shutdown(context.Background()); err != nil {
+		panic(err)
+	}
 	system.Logger().Warn("system stopped successfully")
 }

@@ -107,3 +107,6 @@ func (n *UUID) Generate() uint64 {
 func MaxNodeMax() uint64 {
 	return nodeMax
 }
+
+// AskStartID reserves the high bits for the node owning this generator.
+func (n *UUID) AskStartID() uint64 { return n.node << (totalBits - nodeBits) }

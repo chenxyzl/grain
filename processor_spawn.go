@@ -2,9 +2,10 @@ package grain
 
 import (
 	"fmt"
+	"runtime/debug"
 	"sync"
 
-	"github.com/chenxyzl/grain/al/ringbuffer"
+	"github.com/chenxyzl/grain/internal/ringbuffer"
 )
 
 // processorCreator serializes construction of the same ID, across both spawn
@@ -46,22 +47,44 @@ func (c *processorCreator) unlock(id string, slot *processorCreationSlot) {
 
 // spawnNewProcessor reserves the ID before invoking the producer. A duplicate
 // returns ErrNameExists without constructing an unused actor instance.
-func spawnNewProcessor(system ISystem, opts tOpts) (iProcess, error) {
-	id := opts._self.GetId()
-	creator := system.getProcessorCreator()
+func spawnNewProcessor(system *System, opts actorOptions) (process, error) {
+	return createProcessor(system, opts, false)
+}
+
+func getOrSpawnProcessor(system *System, opts actorOptions) (process, error) {
+	if proc := system.registry.lookup(opts.selfRef.ID()); proc != nil {
+		return proc, nil
+	}
+	return createProcessor(system, opts, true)
+}
+
+// Serialize construction per ID. Failed construction never reaches the registry.
+func createProcessor(system *System, opts actorOptions, reuse bool) (process, error) {
+	id := opts.selfRef.ID()
+	creator := &system.processorCreation
 	slot := creator.lock(id)
 	defer creator.unlock(id, slot)
-	registry := system.getRegistry()
-	if registry.lookup(id) != nil {
+	registry := system.registry
+	if existing := registry.lookup(id); existing != nil {
+		if reuse {
+			return existing, nil
+		}
 		return nil, fmt.Errorf("%w: %s", ErrNameExists, id)
 	}
-	if system.isDraining() {
+	if system.isStopping() || registry.closed.Load() {
 		return nil, ErrSystemStopping
 	}
-	proc := buildProcessor(system, opts)
-	if actual, inserted := registry.register(id, proc); !inserted {
+	proc, err := constructProcessor(system, opts)
+	if err != nil {
+		return nil, err
+	}
+	actual, inserted := registry.register(id, proc)
+	if !inserted {
 		if actual == nil {
 			return nil, ErrSystemStopping
+		}
+		if reuse {
+			return actual, nil
 		}
 		return nil, fmt.Errorf("%w: %s", ErrNameExists, id)
 	}
@@ -69,35 +92,20 @@ func spawnNewProcessor(system ISystem, opts tOpts) (iProcess, error) {
 	return proc, nil
 }
 
-// getOrSpawnProcessor reuses a published instance, or creates one while holding
-// the same per-ID reservation used by explicit spawn. Hits do not take creation locks.
-func getOrSpawnProcessor(system ISystem, opts tOpts) iProcess {
-	id := opts._self.GetId()
-	registry := system.getRegistry()
-	if proc := registry.lookup(id); proc != nil {
-		return proc
-	}
-	creator := system.getProcessorCreator()
-	slot := creator.lock(id)
-	defer creator.unlock(id, slot)
-	if proc := registry.lookup(id); proc != nil {
-		return proc
-	}
-	if system.isDraining() {
-		return nil
-	}
-	proc := buildProcessor(system, opts)
-	actual, inserted := registry.register(id, proc)
-	if inserted {
-		proc.init()
-	}
-	return actual
+func constructProcessor(system *System, opts actorOptions) (proc *processorMailBox, err error) {
+	defer func() {
+		if failure := recover(); failure != nil {
+			system.Logger().Error("actor construction failed", "actor", opts.selfRef.ID(), "panic", failure, "stack", string(debug.Stack()))
+			err = fmt.Errorf("grain: activation failed for %s", opts.selfRef.ID())
+		}
+	}()
+	return buildProcessor(system, opts), nil
 }
 
 // Bind the actor and enqueue Initialize before publication, so an external send
 // cannot overtake startup even if it schedules the drainer before init is called.
-func buildProcessor(system ISystem, opts tOpts) *processorMailBox {
-	proc := &processorMailBox{tOpts: opts, system: system,
+func buildProcessor(system *System, opts actorOptions) *processorMailBox {
+	proc := &processorMailBox{actorOptions: opts, system: system,
 		mailbox: ringbuffer.New[Context](int64(opts.mailboxInitSize), int64(opts.mailboxMaxSize))}
 	proc.receiver = opts.producer()
 	proc.receiver._init(proc.self())

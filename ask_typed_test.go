@@ -1,11 +1,12 @@
 package grain
 
 import (
+	"context"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/chenxyzl/grain/message"
+	"github.com/chenxyzl/grain/internal/message"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -26,7 +27,7 @@ func (a *replier) Receive(ctx Context) {
 	}
 }
 
-func newReplierProcessor(t *testing.T, reply func() proto.Message) (*fakeSys, iProcess) {
+func newReplierProcessor(t *testing.T, reply func() proto.Message) (*System, process) {
 	t.Helper()
 	sys := newFakeSys()
 	p := newTestProcessor(sys, &replier{reply: reply}, 8)
@@ -37,15 +38,15 @@ func newReplierProcessor(t *testing.T, reply func() proto.Message) (*fakeSys, iP
 func TestAskErrCodeReplyIsReturnedAsError(t *testing.T) {
 	_, p := newReplierProcessor(t, func() proto.Message { return message.WithErr("boom") })
 
-	v, err := NoReentryAsk[*message.Unsubscribe](p.self(), &message.Subscribe{EventName: "x"})
+	v, err := Ask[*message.Unsubscribe](context.Background(), p.self(), &message.Subscribe{EventName: "x"})
 	if err == nil {
 		t.Fatalf("an ErrCode reply must surface as an error, got value=%v err=nil", v)
 	}
 	if v != nil {
 		t.Errorf("value must be the zero T on failure, got %v", v)
 	}
-	if !strings.Contains(err.Des, "boom") {
-		t.Errorf("original ErrCode should be passed through, got %q", err.Des)
+	if !strings.Contains(err.Error(), "boom") {
+		t.Errorf("original ErrCode should be passed through, got %q", err.Error())
 	}
 }
 
@@ -53,12 +54,12 @@ func TestAskErrCodeReplyIsReturnedAsError(t *testing.T) {
 func TestAskErrCodeNotSwallowedByInterfaceT(t *testing.T) {
 	_, p := newReplierProcessor(t, func() proto.Message { return message.WithErr("boom") })
 
-	v, err := NoReentryAsk[proto.Message](p.self(), &message.Subscribe{EventName: "x"})
+	v, err := Ask[proto.Message](context.Background(), p.self(), &message.Subscribe{EventName: "x"})
 	if err == nil {
 		t.Fatalf("Ask[proto.Message] must not report an ErrCode reply as success, got value=%v", v)
 	}
-	if !strings.Contains(err.Des, "boom") {
-		t.Errorf("expected the ErrCode to pass through, got %q", err.Des)
+	if !strings.Contains(err.Error(), "boom") {
+		t.Errorf("expected the ErrCode to pass through, got %q", err.Error())
 	}
 }
 
@@ -66,12 +67,12 @@ func TestAskErrCodeNotSwallowedByInterfaceT(t *testing.T) {
 func TestAskPoisonReplyIsReturnedAsError(t *testing.T) {
 	_, p := newReplierProcessor(t, func() proto.Message { return msgPoison })
 
-	v, err := NoReentryAsk[*message.Unsubscribe](p.self(), &message.Subscribe{EventName: "x"})
+	v, err := Ask[*message.Unsubscribe](context.Background(), p.self(), &message.Subscribe{EventName: "x"})
 	if err == nil {
 		t.Fatalf("a Poison reply must surface as an error, got value=%v err=nil", v)
 	}
-	if !strings.Contains(err.Des, "poison") {
-		t.Errorf("expected a poisoned-reply error, got %q", err.Des)
+	if !strings.Contains(err.Error(), "poison") {
+		t.Errorf("expected a poisoned-reply error, got %q", err.Error())
 	}
 }
 
@@ -80,7 +81,7 @@ func TestAskHappyPathReturnsTypedReply(t *testing.T) {
 		return &message.Unsubscribe{EventName: "pong"}
 	})
 
-	v, err := NoReentryAsk[*message.Unsubscribe](p.self(), &message.Subscribe{EventName: "x"})
+	v, err := Ask[*message.Unsubscribe](context.Background(), p.self(), &message.Subscribe{EventName: "x"})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -96,23 +97,23 @@ func TestAskTypeMismatchNamesBothTypes(t *testing.T) {
 		return &message.Unsubscribe{EventName: "wrong type"}
 	})
 
-	v, err := NoReentryAsk[*message.Subscribe](p.self(), &message.Subscribe{EventName: "x"})
+	v, err := Ask[*message.Subscribe](context.Background(), p.self(), &message.Subscribe{EventName: "x"})
 	if err == nil {
 		t.Fatalf("a reply of the wrong type must be an error, got value=%v", v)
 	}
-	if !strings.Contains(err.Des, "message.Subscribe") || !strings.Contains(err.Des, "message.Unsubscribe") {
-		t.Errorf("error should name the wanted and the received type, got %q", err.Des)
+	if !strings.Contains(err.Error(), "message.Subscribe") || !strings.Contains(err.Error(), "message.Unsubscribe") {
+		t.Errorf("error should name the wanted and the received type, got %q", err.Error())
 	}
 }
 
 // The nil-target guard lives in askImpl, so NoReentryAsk(nil, ...) errors instead of panicking.
 func TestNoReentryAskNilTarget(t *testing.T) {
-	v, err := NoReentryAsk[*message.Unsubscribe](nil, &message.Subscribe{EventName: "x"})
+	v, err := Ask[*message.Unsubscribe](context.Background(), nil, &message.Subscribe{EventName: "x"})
 	if err == nil {
 		t.Fatalf("a nil target must be an error, got value=%v", v)
 	}
-	if !strings.Contains(err.Des, "target is nil") {
-		t.Errorf("expected a nil-target error, got %q", err.Des)
+	if !strings.Contains(err.Error(), "target is nil") {
+		t.Errorf("expected a nil-target error, got %q", err.Error())
 	}
 }
 
@@ -124,7 +125,7 @@ type selfAskErrActor struct {
 
 type askOutcome struct {
 	nilValue bool
-	err      *message.ErrCode
+	err      error
 }
 
 func (a *selfAskErrActor) Started() {}
@@ -158,8 +159,8 @@ func TestBaseActorAskErrCodeReplyIsReturnedAsError(t *testing.T) {
 		if !got.nilValue {
 			t.Errorf("value must be the zero T on failure")
 		}
-		if !strings.Contains(got.err.Des, "boom") {
-			t.Errorf("expected the ErrCode to pass through, got %q", got.err.Des)
+		if !strings.Contains(got.err.Error(), "boom") {
+			t.Errorf("expected the ErrCode to pass through, got %q", got.err.Error())
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("timeout waiting for the self-ask to return")

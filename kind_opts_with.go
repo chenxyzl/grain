@@ -1,41 +1,42 @@
 package grain
 
-// WithOptsMailboxSize sets the mailbox's INITIAL capacity (default 8). The mailbox doubles on
+// WithMailboxSize sets the mailbox's INITIAL capacity (default 8). The mailbox doubles on
 // demand up to its max size, so this is only a floor: raise it to pre-reserve for a kind known to
 // burst and skip the doublings. It trades memory per actor against a one-off growth cost and does
-// not affect steady-state throughput. See WithOptsMailboxMaxSize for the ceiling.
-func WithOptsMailboxSize(size int) KindOptFunc {
-	return func(opts *tOpts) {
+// not affect steady-state throughput. See WithMailboxMaxSize for the ceiling.
+func WithMailboxSize(size int) ActorOption {
+	return func(opts *actorOptions) {
 		opts.mailboxInitSize = size
 	}
 }
 
-// WithOptsMailboxMaxSize sets the mailbox's MAX capacity (default 4096). Once full at this size,
+// WithMailboxMaxSize sets the mailbox's MAX capacity (default 4096). Once full at this size,
 // further messages overflow to a dead letter instead of blocking the sender.
-func WithOptsMailboxMaxSize(size int) KindOptFunc {
-	return func(opts *tOpts) {
+func WithMailboxMaxSize(size int) ActorOption {
+	return func(opts *actorOptions) {
 		opts.mailboxMaxSize = size
 	}
 }
 
-func WithOptsPoisonFirstOnQuit(poisonFirstOnQuit bool) KindOptFunc {
-	return func(opts *tOpts) {
+// WithStopFirst(false) drains this actor after ordinary actors and before internal services.
+func WithStopFirst(poisonFirstOnQuit bool) ActorOption {
+	return func(opts *actorOptions) {
 		opts.poisonFirstOnQuit = poisonFirstOnQuit
 	}
 }
-func WithOptsKindName(kindName string) KindOptFunc {
-	return func(opts *tOpts) {
+
+// WithKindName assigns a custom local kind. Framework kinds are reserved.
+func WithKindName(kindName string) ActorOption {
+	return func(opts *actorOptions) {
+		if err := validateKindName(kindName); err != nil {
+			opts.kindErr = err
+			return
+		}
 		opts.kind = kindName
 	}
 }
-func withOptsDirectSelf(name string, address string, system ISystem) KindOptFunc {
-	return func(opts *tOpts) {
-		opts._self = newDirectActorRef(opts.kind, name, address, system)
-	}
-}
-func withOptsClusterSelf(actorRef ActorRef) KindOptFunc {
-	return func(opts *tOpts) {
-		opts._self = actorRef
-		opts.kind = opts._self.GetKind()
+func withBuiltinKind(kindName string) ActorOption {
+	return func(opts *actorOptions) {
+		opts.kind = kindName
 	}
 }

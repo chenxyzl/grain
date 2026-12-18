@@ -1,8 +1,8 @@
 package grain
 
 import (
-	"github.com/chenxyzl/grain/ghelper"
-	"github.com/chenxyzl/grain/message"
+	"github.com/chenxyzl/grain/internal/ghelper"
+	"github.com/chenxyzl/grain/internal/message"
 )
 
 type callKind uint8

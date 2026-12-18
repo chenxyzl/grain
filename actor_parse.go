@@ -38,7 +38,7 @@ func parseCache(fullPath string) (typ, kind, name, directAddr string) {
 		directAddr = name[k+1:]
 		name = name[:k]
 		// Matches Split("@")[1]: a second '@' ends directAddr. Unreachable for an id this package
-		// builds — ValidateActorName bars '@' in a name, and addresses never contain one — but
+		// builds — validateActorName bars '@' in a name, and addresses never contain one — but
 		// fullPath also arrives off the wire, so keep the established shape for garbage rather
 		// than inventing a new one here.
 		if k2 := strings.IndexByte(directAddr, '@'); k2 >= 0 {
@@ -50,7 +50,6 @@ func parseCache(fullPath string) (typ, kind, name, directAddr string) {
 
 // cacheParse is embedded BY VALUE in actorIdWrapper, so these are never called on a nil receiver —
 // the getters have no nil guard for that reason.
-func (x *cacheParse) GetType() string       { return x.d8c }
-func (x *cacheParse) GetKind() string       { return x.kind }
-func (x *cacheParse) GetName() string       { return x.name }
-func (x *cacheParse) GetDirectAddr() string { return x.directAddr }
+func (x *cacheParse) Kind() string          { return x.kind }
+func (x *cacheParse) Name() string          { return x.name }
+func (x *cacheParse) directAddress() string { return x.directAddr }

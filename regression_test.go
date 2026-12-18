@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/chenxyzl/grain/message"
-	"github.com/chenxyzl/grain/remote"
+	"github.com/chenxyzl/grain/internal/message"
+	"github.com/chenxyzl/grain/internal/remote"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -23,12 +23,12 @@ func TestDeliverReplyNeverBlocks(t *testing.T) {
 	sys := newTestSystem(t)
 	const snId = 42
 
-	_ = sys.registerAsk(snId) // an Ask is in flight
-	sys.wakePendingAsks()     // shutdown fills the cap-1 buffer, entry left in place
+	_ = sys.registerAsk(snId)     // an Ask is in flight
+	sys.pending.wakePendingAsks() // shutdown fills the cap-1 buffer, entry left in place
 
 	done := make(chan struct{})
 	go func() {
-		sys.deliverReply(snId, &message.Unsubscribe{EventName: "late-reply"})
+		sys.pending.deliverReply(snId, &message.Unsubscribe{EventName: "late-reply"})
 		close(done)
 	}()
 	select {
@@ -56,12 +56,12 @@ func (a *relayActor) Receive(ctx Context) { a.forwarded.Add(1) }
 func TestPoisonInTransitIsForwardedNotInterpreted(t *testing.T) {
 	sys := newTestSystem(t)
 	r := &relayActor{}
-	relayRef, err := sys.SpawnNamed(func() IActor { return r },
-		"10.255.255.1:59999", WithOptsKindName(defaultWriteStreamKind))
+	relayRef, err := sys.SpawnNamed(func() Actor { return r },
+		"10.255.255.1:59999", withBuiltinKind(defaultWriteStreamKind))
 	if err != nil {
 		t.Fatal(err)
 	}
-	proc := sys.registry.lookup(relayRef.GetId())
+	proc := sys.registry.lookup(relayRef.ID())
 	if proc == nil {
 		t.Fatal("relay not registered")
 	}
@@ -91,7 +91,7 @@ func TestPoisonInTransitIsForwardedNotInterpreted(t *testing.T) {
 func TestPoisonAddressedToSelfStillStops(t *testing.T) {
 	sys := newTestSystem(t)
 	r := &relayActor{}
-	ref, err := sys.SpawnNamed(func() IActor { return r }, "self-poison")
+	ref, err := sys.SpawnNamed(func() Actor { return r }, "self-poison")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -99,7 +99,7 @@ func TestPoisonAddressedToSelfStillStops(t *testing.T) {
 
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		if sys.registry.lookup(ref.GetId()) == nil {
+		if sys.registry.lookup(ref.ID()) == nil {
 			if got := r.forwarded.Load(); got != 0 {
 				t.Fatalf("poison was handed to Receive %d times instead of being interpreted", got)
 			}
@@ -140,11 +140,11 @@ func TestLeaseNotRevokedWhenActorsDoNotDrain(t *testing.T) {
 	sys := newTestSystem(t)
 	rec := &leaseRecorder{}
 	sys.clusterProvider = rec
-	sys.config.stopWaitTimeSecond = 1 // two phases, so ~2s
+	sys.config.shutdownTimeout = time.Second // two phases, so ~2s
 
 	release := make(chan struct{})
 	t.Cleanup(func() { close(release) }) // let the wedged goroutine exit with the test
-	ref, err := sys.SpawnNamed(func() IActor { return &wedgedActor{release: release} }, "wedged")
+	ref, err := sys.SpawnNamed(func() Actor { return &wedgedActor{release: release} }, "wedged")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -155,8 +155,7 @@ func TestLeaseNotRevokedWhenActorsDoNotDrain(t *testing.T) {
 	}
 
 	// and the decision must actually reach the provider
-	sys.ForceStop(nil)
-	sys.WaitStopSignal(nil, nil)
+	_ = sys.Shutdown(t.Context())
 	if !rec.stopped.Load() {
 		t.Fatal("provider.stop was never called")
 	}
@@ -171,13 +170,12 @@ func TestLeaseRevokedOnCleanDrain(t *testing.T) {
 	sys := newTestSystem(t)
 	rec := &leaseRecorder{}
 	sys.clusterProvider = rec
-	sys.config.stopWaitTimeSecond = 5
+	sys.config.shutdownTimeout = 5 * time.Second
 
-	if _, err := sys.SpawnNamed(func() IActor { return &sink{} }, "tidy"); err != nil {
+	if _, err := sys.SpawnNamed(func() Actor { return &sink{} }, "tidy"); err != nil {
 		t.Fatal(err)
 	}
-	sys.ForceStop(nil)
-	sys.WaitStopSignal(nil, nil)
+	_ = sys.Shutdown(t.Context())
 
 	if !rec.stopped.Load() {
 		t.Fatal("provider.stop was never called")
@@ -195,7 +193,7 @@ func TestLeaseRevokedOnCleanDrain(t *testing.T) {
 func TestInboundInitializeIsRefused(t *testing.T) {
 	sys := newTestSystem(t)
 	c := &startCounter{}
-	ref, err := sys.SpawnNamed(func() IActor { return c }, "victim")
+	ref, err := sys.SpawnNamed(func() Actor { return c }, "victim")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -205,8 +203,8 @@ func TestInboundInitializeIsRefused(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sys.RecvEnvelope(&remote.Envelope{
-		Target:  ref.GetId(),
+	sys.recvEnvelope(&remote.Envelope{
+		Target:  ref.ID(),
 		MsgName: msgNameInitialize,
 		Content: body,
 		MsgSnId: 999,
@@ -221,7 +219,7 @@ func TestInboundInitializeIsRefused(t *testing.T) {
 // A remote Poison must still be routed: that is how stopping a grain on another node works.
 func TestInboundPoisonIsStillDelivered(t *testing.T) {
 	sys := newTestSystem(t)
-	ref, err := sys.SpawnNamed(func() IActor { return &startCounter{} }, "poisonable")
+	ref, err := sys.SpawnNamed(func() Actor { return &startCounter{} }, "poisonable")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -229,13 +227,13 @@ func TestInboundPoisonIsStillDelivered(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sys.RecvEnvelope(&remote.Envelope{
-		Target:  ref.GetId(),
+	sys.recvEnvelope(&remote.Envelope{
+		Target:  ref.ID(),
 		MsgName: string(proto.MessageName(msgPoison)),
 		Content: body,
 		MsgSnId: 1000,
 	})
-	waitFor(t, func() bool { return sys.registry.lookup(ref.GetId()) == nil }, "remote poison to stop the actor")
+	waitFor(t, func() bool { return sys.registry.lookup(ref.ID()) == nil }, "remote poison to stop the actor")
 }
 
 type startCounter struct {
@@ -255,12 +253,12 @@ func TestTellToMissingActorDeadLetters(t *testing.T) {
 	got := make(chan DeadLetter, 16)
 	sys.config.deadLetterHandler = func(d DeadLetter) { got <- d }
 
-	ref, err := sys.SpawnNamed(func() IActor { return &sink{} }, "gone")
+	ref, err := sys.SpawnNamed(func() Actor { return &sink{} }, "gone")
 	if err != nil {
 		t.Fatal(err)
 	}
 	sys.Poison(ref)
-	waitFor(t, func() bool { return sys.registry.lookup(ref.GetId()) == nil }, "actor to deregister")
+	waitFor(t, func() bool { return sys.registry.lookup(ref.ID()) == nil }, "actor to deregister")
 	for len(got) > 0 { // discard anything the stop itself produced
 		<-got
 	}
@@ -271,7 +269,7 @@ func TestTellToMissingActorDeadLetters(t *testing.T) {
 		if d.Reason != DeadLetterReasonNotFound {
 			t.Errorf("reason = %q, want %q", d.Reason, DeadLetterReasonNotFound)
 		}
-		if d.Target == nil || d.Target.GetId() != ref.GetId() {
+		if d.Target == nil || d.Target.ID() != ref.ID() {
 			t.Errorf("target = %v, want %v", d.Target, ref)
 		}
 		if d.MsgSnId != 7 {
@@ -290,7 +288,11 @@ func TestTellToUnhostedKindDeadLetters(t *testing.T) {
 	sys.config.deadLetterHandler = func(d DeadLetter) { got <- d }
 
 	// the fakeProvider hosts "player" only
-	sys.tellWithSender(sys.GetClusterActorRef("nosuchkind", "1"),
+	ref, err := sys.ClusterRef("nosuchkind", "1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sys.tellWithSender(ref,
 		&message.Unsubscribe{EventName: "x"}, nil, 9)
 	select {
 	case d := <-got:
@@ -312,8 +314,8 @@ func TestStreamWriteWithNoStreamDeadLetters(t *testing.T) {
 	sys.config.deadLetterHandler = func(d DeadLetter) { got <- d }
 
 	peer := "10.255.255.1:59999"
-	wsRef := newDirectActorRef(defaultWriteStreamKind, peer, sys.getAddr(), sys)
-	w := &streamWriteActor{router: wsRef, address: peer} // Started() never ran: conn/remote nil
+	wsRef := newDirectActorRef(defaultWriteStreamKind, peer, sys.addr, sys)
+	w := &streamWriteActor{address: peer} // Started() never ran: conn/remote nil
 	w._init(wsRef)
 
 	target := newDirectActorRef("player", "g1", peer, sys)
@@ -337,17 +339,9 @@ func TestGetClusterActorRefRejectsSeparatorsInName(t *testing.T) {
 	sys := newTestSystem(t)
 	for _, name := range []string{"tenant/42", "a@b", "", "/", "x/"} {
 		t.Run("name="+name, func(t *testing.T) {
-			defer func() {
-				r := recover()
-				if r == nil {
-					t.Fatalf("GetClusterActorRef(%q) did not panic; it would have returned an "+
-						"unroutable ref", name)
-				}
-				if s, ok := r.(string); !ok || !strings.Contains(s, "invalid actor name") {
-					t.Fatalf("panic did not name the problem: %v", r)
-				}
-			}()
-			sys.GetClusterActorRef("player", name)
+			if ref, err := sys.ClusterRef("player", name); err == nil || ref != nil || !strings.Contains(err.Error(), "invalid actor name") {
+				t.Fatalf("ref=%v err=%v", ref, err)
+			}
 		})
 	}
 }
@@ -356,10 +350,13 @@ func TestGetClusterActorRefRejectsSeparatorsInName(t *testing.T) {
 func TestGetClusterActorRefAcceptsOrdinaryNames(t *testing.T) {
 	sys := newTestSystem(t)
 	for _, name := range []string{"1234567890123456789", "room-abc", "player_1", "tenant.42", "a:b"} {
-		ref := sys.GetClusterActorRef("player", name)
-		if ref.GetKind() != "player" || ref.GetName() != name || !ref.isCluster() {
+		ref, err := sys.ClusterRef("player", name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ref.Kind() != "player" || ref.Name() != name || !ref.isCluster() {
 			t.Errorf("name %q: kind=%q name=%q isCluster=%v", name,
-				ref.GetKind(), ref.GetName(), ref.isCluster())
+				ref.Kind(), ref.Name(), ref.isCluster())
 		}
 	}
 }
@@ -368,7 +365,7 @@ func TestGetClusterActorRefAcceptsOrdinaryNames(t *testing.T) {
 func TestSpawnNamedRejectsSeparatorsInName(t *testing.T) {
 	sys := newTestSystem(t)
 	for _, name := range []string{"a/b", "a@b", ""} {
-		ref, err := sys.SpawnNamed(func() IActor { return &sink{} }, name)
+		ref, err := sys.SpawnNamed(func() Actor { return &sink{} }, name)
 		if !errors.Is(err, ErrInvalidName) {
 			t.Errorf("SpawnNamed(%q): err = %v, want ErrInvalidName", name, err)
 		}
@@ -380,13 +377,13 @@ func TestSpawnNamedRejectsSeparatorsInName(t *testing.T) {
 
 func TestValidateActorName(t *testing.T) {
 	for _, name := range []string{"a", "1", "room-1", "a.b", "a:b", "a_b"} {
-		if err := ValidateActorName(name); err != nil {
-			t.Errorf("ValidateActorName(%q) = %v, want nil", name, err)
+		if err := validateActorName(name); err != nil {
+			t.Errorf("validateActorName(%q) = %v, want nil", name, err)
 		}
 	}
 	for _, name := range []string{"", "/", "@", "a/b", "a@b", "a/b@c"} {
-		if err := ValidateActorName(name); !errors.Is(err, ErrInvalidName) {
-			t.Errorf("ValidateActorName(%q) = %v, want ErrInvalidName", name, err)
+		if err := validateActorName(name); !errors.Is(err, ErrInvalidName) {
+			t.Errorf("validateActorName(%q) = %v, want ErrInvalidName", name, err)
 		}
 	}
 }
@@ -395,7 +392,7 @@ func TestValidateActorName(t *testing.T) {
 // execution-scope check must reject the child before it can release actor permission.
 type goroutineAsker struct {
 	BaseActor
-	fired chan *message.ErrCode
+	fired chan error
 }
 
 func (a *goroutineAsker) Started() {}
@@ -414,15 +411,15 @@ func (a *goroutineAsker) Receive(ctx Context) {
 
 func TestAskFromChildGoroutineIsRejected(t *testing.T) {
 	sys := newTestSystem(t)
-	actor := &goroutineAsker{fired: make(chan *message.ErrCode, 1)}
-	ref, err := sys.SpawnNamed(func() IActor { return actor }, "goroutine-asker")
+	actor := &goroutineAsker{fired: make(chan error, 1)}
+	ref, err := sys.SpawnNamed(func() Actor { return actor }, "goroutine-asker")
 	if err != nil {
 		t.Fatal(err)
 	}
 	ref.Tell(&message.Unsubscribe{})
 	select {
 	case err := <-actor.fired:
-		if !errors.Is(err, message.CodeAskInvalidContext) {
+		if !errors.Is(err, ErrAskInvalidContext) {
 			t.Fatalf("expected invalid context, got %v", err)
 		}
 	case <-time.After(time.Second):

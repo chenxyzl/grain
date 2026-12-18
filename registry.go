@@ -4,19 +4,20 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"github.com/chenxyzl/grain/al/safemap"
+	"github.com/chenxyzl/grain/internal/safemap"
 )
 
 // registry owns only the actor ID index. Creation and startup belong to the spawner.
 type registry struct {
 	registrationMu sync.RWMutex
+	draining       *removalWait
 	closed         atomic.Bool
-	processes      safemap.ConcurrentMap[string, iProcess]
+	processes      safemap.ConcurrentMap[string, process]
 }
 
-func newRegistry() *registry { return &registry{processes: safemap.NewStringC[iProcess]()} }
+func newRegistry() *registry { return &registry{processes: safemap.NewStringC[process]()} }
 
-func (r *registry) lookup(id string) iProcess {
+func (r *registry) lookup(id string) process {
 	proc, _ := r.processes.Get(id)
 	return proc
 }
@@ -31,7 +32,7 @@ func (r *registry) closeRegistration() {
 // register returns (nil, false) after closeRegistration.
 // Otherwise it atomically publishes proc or returns the existing instance. It never
 // constructs or starts a processor; only the inserting caller may start it.
-func (r *registry) register(id string, proc iProcess) (actual iProcess, inserted bool) {
+func (r *registry) register(id string, proc process) (actual process, inserted bool) {
 	r.registrationMu.RLock()
 	defer r.registrationMu.RUnlock()
 	if r.closed.Load() {
@@ -45,10 +46,25 @@ func (r *registry) register(id string, proc iProcess) (actual iProcess, inserted
 }
 
 // remove cannot evict a newer activation that has reused the same actor ID.
-func (r *registry) remove(id string, expected iProcess) {
-	r.processes.RemoveCb(id, func(_ string, actual iProcess, exists bool) bool {
+func (r *registry) remove(id string, expected process) {
+	removed := r.processes.RemoveCb(id, func(_ string, actual process, exists bool) bool {
 		return exists && actual == expected
 	})
+	if !removed || !r.closed.Load() {
+		return
+	}
+	// Always release the shard before taking registrationMu. A racing snapshot
+	// either sees the deletion or installs a waiter before this notification.
+	r.registrationMu.Lock()
+	defer r.registrationMu.Unlock()
+	w := r.draining
+	if w != nil && w.pending[id] == expected && expected != nil {
+		delete(w.pending, id)
+		if len(w.pending) == 0 {
+			close(w.done)
+			r.draining = nil
+		}
+	}
 }
 
 // rangeIt invokes fun once per registered process. It MUST snapshot first and call fun
@@ -56,16 +72,51 @@ func (r *registry) remove(id string, expected iProcess) {
 // holds a shard read lock, and RWMutex read locks are not reentrant once a writer is queued,
 // so a nested lookup on the same shard would wedge it. The snapshot may therefore hold an
 // already-stopped process — every operation callers do on it must be idempotent.
-func (r *registry) rangeIt(fun func(key string, v iProcess)) {
+func (r *registry) rangeIt(fun func(key string, v process)) {
 	type entry struct {
 		key  string
-		proc iProcess
+		proc process
 	}
 	var snapshot []entry
-	r.processes.IterCb(func(key string, v iProcess) {
+	r.processes.IterCb(func(key string, v process) {
 		snapshot = append(snapshot, entry{key, v})
 	})
 	for _, e := range snapshot {
 		fun(e.key, e.proc)
 	}
+}
+
+// Only the shutdown coordinator waits, one group at a time. Registration
+// is already closed, so a removed ID cannot reappear during this wait.
+type removalWait struct {
+	pending map[string]process
+	done    chan struct{}
+}
+
+func (r *registry) waitForRemoval(group []process) *removalWait {
+	r.registrationMu.Lock()
+	defer r.registrationMu.Unlock()
+	w := &removalWait{pending: make(map[string]process, len(group)), done: make(chan struct{})}
+	for _, p := range group {
+		id := p.self().ID()
+		if r.lookup(id) == p {
+			w.pending[id] = p
+		}
+	}
+	if len(w.pending) == 0 {
+		close(w.done)
+	} else {
+		r.draining = w
+	}
+	return w
+}
+
+// On timeout detach the waiter before the next phase takes ownership.
+func (r *registry) finishWait(w *removalWait) map[string]process {
+	r.registrationMu.Lock()
+	defer r.registrationMu.Unlock()
+	if r.draining == w {
+		r.draining = nil
+	}
+	return w.pending
 }

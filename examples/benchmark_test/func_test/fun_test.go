@@ -18,7 +18,6 @@ func f() (v *testCase) {
 		}
 	}()
 	panic("err1111")
-	return v
 }
 
 func TestPanic(t *testing.T) {

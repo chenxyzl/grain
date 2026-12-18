@@ -23,9 +23,9 @@ func TestConfigDefaultsForEtcdAndGrpc(t *testing.T) {
 
 func TestConfigEtcdAndGrpcOptions(t *testing.T) {
 	c := newConfig("cluster", "v1", nil,
-		WithConfigEtcdDialTimeout(3*time.Second),
-		WithConfigEtcdLeaseTTLSecond(4),
-		WithConfigGrpcListenAddr("10.0.0.7:9000"),
+		WithEtcdDialTimeout(3*time.Second),
+		WithEtcdLeaseTTL(4*time.Second),
+		WithGRPCListenAddr("10.0.0.7:9000"),
 	)
 	if c.etcdDialTimeout != 3*time.Second {
 		t.Errorf("etcdDialTimeout = %v, want 3s", c.etcdDialTimeout)
@@ -44,30 +44,32 @@ func TestConfigEtcdAndGrpcOptions(t *testing.T) {
 func TestConfigRejectsDegenerateValues(t *testing.T) {
 	for _, tc := range []struct {
 		name string
-		opt  ConfigOptFunc
+		opt  Option
 		want string
 	}{
-		{"zero ask timeout", WithConfigAskTimeout(0), "WithConfigAskTimeout"},
-		{"negative ask timeout", WithConfigAskTimeout(-time.Second), "WithConfigAskTimeout"},
-		{"zero request timeout", WithConfigEtcdRequestTimeout(0), "WithConfigEtcdRequestTimeout"},
-		{"negative request timeout", WithConfigEtcdRequestTimeout(-time.Second), "WithConfigEtcdRequestTimeout"},
-		{"zero dial timeout", WithConfigEtcdDialTimeout(0), "WithConfigEtcdDialTimeout"},
-		{"negative dial timeout", WithConfigEtcdDialTimeout(-time.Second), "WithConfigEtcdDialTimeout"},
-		{"zero lease ttl", WithConfigEtcdLeaseTTLSecond(0), "WithConfigEtcdLeaseTTLSecond"},
-		{"negative lease ttl", WithConfigEtcdLeaseTTLSecond(-5), "WithConfigEtcdLeaseTTLSecond"},
-		{"empty listen addr", WithConfigGrpcListenAddr(""), "WithConfigGrpcListenAddr"},
+		{"zero ask timeout", WithAskTimeout(0), "WithAskTimeout"},
+		{"negative ask timeout", WithAskTimeout(-time.Second), "WithAskTimeout"},
+		{"zero request timeout", WithEtcdRequestTimeout(0), "WithEtcdRequestTimeout"},
+		{"negative request timeout", WithEtcdRequestTimeout(-time.Second), "WithEtcdRequestTimeout"},
+		{"zero dial timeout", WithEtcdDialTimeout(0), "WithEtcdDialTimeout"},
+		{"negative dial timeout", WithEtcdDialTimeout(-time.Second), "WithEtcdDialTimeout"},
+		{"zero lease ttl", WithEtcdLeaseTTL(0), "WithEtcdLeaseTTL"},
+		{"negative lease ttl", WithEtcdLeaseTTL(-5), "WithEtcdLeaseTTL"},
+		{"empty listen addr", WithGRPCListenAddr(""), "WithGRPCListenAddr"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			defer func() {
-				r := recover()
-				if r == nil {
-					t.Fatal("want a panic naming the option, got none")
-				}
-				if msg, ok := r.(string); !ok || !strings.Contains(msg, tc.want) {
-					t.Errorf("panic must name %s so the fix is obvious, got %v", tc.want, r)
-				}
-			}()
-			newConfig("cluster", "v1", nil, tc.opt)
+			_, err := buildConfig("cluster", tc.opt)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("expected %s error, got %v", tc.want, err)
+			}
 		})
 	}
+}
+
+func newConfig(name, version string, endpoints []string, opts ...Option) *config {
+	cfg, err := buildConfig(name, append([]Option{WithVersion(version), WithEtcdEndpoints(endpoints...)}, opts...)...)
+	if err != nil {
+		panic(err)
+	}
+	return cfg
 }

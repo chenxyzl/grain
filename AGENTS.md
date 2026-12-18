@@ -2,7 +2,7 @@
 
 ## Project Structure & Module Organization
 
-The root `grain` package implements actor lifecycle, mailboxes, reentrant requests, scheduling, and cluster routing. `message/` and `remote/` contain protobuf definitions and generated Go code. Utilities live in `al/`, `uuid/`, and `ghelper/`. Tests sit alongside implementation files as `*_test.go`.
+The root `grain` package implements actor lifecycle, mailboxes, reentrant requests, scheduling, and cluster routing. `internal/message/` and `internal/remote/` contain protobuf definitions and generated Go code. Utilities live under `internal/`. Tests sit alongside implementation files as `*_test.go`.
 
 `examples/` is a separate Go module linked through `go.work`. Read `README.md`, `README_ZH.md`, and `docs/reentrancy.md` for usage and execution semantics.
 
@@ -11,7 +11,7 @@ The root `grain` package implements actor lifecycle, mailboxes, reentrant reques
 Use Go 1.27, as required by the root module and workspace.
 
 - `go build ./...`: build the library and root-module packages.
-- `go test ./...`: run root-module tests; this excludes the nested examples module.
+- `go test ./...`: run root-module tests. Run `cd examples && go test ./...` separately. Set `GRAIN_TEST_ETCD` to a test endpoint to include etcd integration tests.
 - `go test -race . -run 'Test(Reentrancy|SelfAsk|Ask|PreStop)'`: check request and lifecycle concurrency.
 - `go test . -run '^$' -bench BenchmarkRingBufferPushPop -benchmem`: measure queue performance and allocations.
 - `cd examples && go run ./hello_first`: run the introductory example with etcd listening on `127.0.0.1:2379`.
@@ -38,3 +38,7 @@ If `.codegraph/` exists at the repository root, use `codegraph_explore` or `code
 ## Change history
 
 For each problem fixed, append the date, symptom, resulting behavior, and any caller migration steps to CHANGELIST.md. Preserve earlier entries.
+
+## API and dependency design
+
+Keep identifiers private unless a caller outside the package needs them. Return concrete types from constructors when appropriate. Define narrow interfaces at the point of use when a component only needs a subset of operations. Prefer standard library facilities and justify new dependencies. Preserve log rotation, serialized execution, delivery semantics, and cluster ownership when simplifying code.

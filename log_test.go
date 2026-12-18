@@ -26,8 +26,8 @@ func TestWithConfigLoggerWins(t *testing.T) {
 	var configured, global bytes.Buffer
 	setDefaultForTest(t, newBufLogger(&global, "global"))
 
-	sys := &system{config: newConfig("c", "v", nil,
-		WithConfigLogger(newBufLogger(&configured, "configured")))}
+	sys := &System{config: newConfig("c", "v", nil,
+		WithLogger(newBufLogger(&configured, "configured")))}
 	sys.logger.Store(sys.config.logger) // NewSystem
 
 	// mirror the two tagging sites (system_life.go Start / init) without etcd
@@ -55,13 +55,13 @@ func TestWithConfigLoggerWins(t *testing.T) {
 	}
 }
 
-// TestNoConfigLoggerResolvesDefaultLate pins the ordering rule InitLog depends on: with no
+// TestNoConfigLoggerResolvesDefaultLate checks default logger resolution: with no
 // configured logger the default is read at each rebuild, so a SetDefault after NewSystem lands.
 func TestNoConfigLoggerResolvesDefaultLate(t *testing.T) {
 	var early, late bytes.Buffer
 	setDefaultForTest(t, newBufLogger(&early, "early"))
 
-	sys := &system{config: newConfig("c", "v", nil)} // NewSystem: nil logger is the mechanism
+	sys := &System{config: newConfig("c", "v", nil)} // NewSystem: nil logger is the mechanism
 
 	setDefaultForTest(t, newBufLogger(&late, "late"))
 
@@ -80,7 +80,7 @@ func TestWithConfigLoggerNilIsIgnored(t *testing.T) {
 	var global bytes.Buffer
 	setDefaultForTest(t, newBufLogger(&global, "global"))
 
-	sys := &system{config: newConfig("c", "v", nil, WithConfigLogger(nil))}
+	sys := &System{config: newConfig("c", "v", nil, WithLogger(nil))}
 	sys.Logger().Info("hello") // must not panic
 
 	if !strings.Contains(global.String(), "hello") {
@@ -94,7 +94,7 @@ func TestActorLoggerInheritsConfiguredLogger(t *testing.T) {
 	setDefaultForTest(t, slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil))) // must NOT be used
 
 	sys := newFakeSys()
-	sys.logger = newBufLogger(&configured, "configured").With("system", "1.2.3.4:9000", "node", 7)
+	sys.logger.Store(newBufLogger(&configured, "configured").With("system", "1.2.3.4:9000", "node", 7))
 
 	act := &replier{}
 	p := newTestProcessor(sys, act, 8)
@@ -115,22 +115,26 @@ func TestForceStopBeforeStartDoesNotPanic(t *testing.T) {
 	var global bytes.Buffer
 	setDefaultForTest(t, newBufLogger(&global, "global"))
 
-	sys := NewSystem("c", "v", nil).(*system)
+	sys, err := NewSystem("c", WithEtcdEndpoints("localhost:2379"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	if sys.logger.Load() != nil {
-		t.Fatal("with no WithConfigLogger, NewSystem must leave the logger unbuilt so " +
+		t.Fatal("with no WithLogger, NewSystem must leave the logger unbuilt so " +
 			"Logger() can resolve slog.Default() late")
 	}
-	sys.ForceStop(nil) // must not panic
+	sys.fail(nil)
+	<-sys.Done()
 
-	if !strings.Contains(global.String(), "forceStop") {
+	if !strings.Contains(global.String(), "system stopping") {
 		t.Errorf("ForceStop should have logged through the process default, got %q", global.String())
 	}
 }
 
 // TestSystemLoggerIsRaceFree: Start() and init() build x.logger while grpc is already accepting,
-// so RecvEnvelope's Logger() read races those writes. Run under -race.
+// so recvEnvelope's Logger() read races those writes. Run under -race.
 func TestSystemLoggerIsRaceFree(t *testing.T) {
-	sys := &system{config: newConfig("c", "v", nil)}
+	sys := &System{config: newConfig("c", "v", nil)}
 
 	stop := make(chan struct{})
 	var wg sync.WaitGroup

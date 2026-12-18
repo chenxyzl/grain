@@ -1,24 +1,28 @@
 package grain
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
 
-	"github.com/chenxyzl/grain/al/ringbuffer"
-	"github.com/chenxyzl/grain/al/safemap"
-	internalmsg "github.com/chenxyzl/grain/internal/message"
-	"github.com/chenxyzl/grain/message"
+	"github.com/chenxyzl/grain/internal/message"
+	"github.com/chenxyzl/grain/internal/ringbuffer"
+	"github.com/chenxyzl/grain/internal/safemap"
 	"google.golang.org/protobuf/proto"
 )
 
-var _ IActor = (*eventStream)(nil)
+var _ Actor = (*eventStream)(nil)
 
 type eventStream struct {
+	startup     context.Context
+	stopWatch   context.CancelFunc
+	initialized chan error
 	BaseActor
-	provider          iProvider
+	provider          eventRegistry
 	nodeId            uint64
 	eventStreamPrefix string
 	eventStreamMaps   *safemap.RWMap[string, *safemap.RWMap[uint64, ActorRef]] //eventName:eventStreamId:nodeId-actorId
@@ -27,11 +31,11 @@ type eventStream struct {
 	// (110ns and 72B each) to reproduce a value that never changes while the subscription lives.
 	sub              map[string]map[string]ActorRef
 	pendingEventSync map[string]struct{}
-	cancelRetry      CancelScheduleFunc
+	cancelRetry      context.CancelFunc
 	retryPending     atomic.Bool // queued or executing; shared with the timer callback
 }
 
-func newEventStream(nodeId uint64, provider iProvider, eventStreamPrefix string) IActor {
+func newEventStream(nodeId uint64, provider eventRegistry, eventStreamPrefix string) *eventStream {
 	return &eventStream{
 		nodeId:            nodeId,
 		provider:          provider,
@@ -41,24 +45,34 @@ func newEventStream(nodeId uint64, provider iProvider, eventStreamPrefix string)
 }
 
 func (x *eventStream) Started() {
-	x.Logger().Info("EventStream started ...")
-	err := x.watchEventStream()
+	ctx := x.startup
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	x.startup = nil
+	err := errors.New("event stream startup interrupted")
+	defer func() {
+		if x.initialized != nil {
+			x.initialized <- err
+		}
+	}()
+	err = x.watchEventStream(ctx)
 	if err != nil {
-		// stop self rather than panic; start()'s recover would only swallow it anyway
-		x.Logger().Error("watchEventStream err, stop self", "err", err)
-		x.GetSystem().Poison(x.Self())
-		return
+		x.System().Poison(x.Self())
 	}
 }
 
 func (x *eventStream) PreStop() {
+	if x.stopWatch != nil {
+		x.stopWatch()
+	}
 	x.stopRetry()
 	x.Logger().Info("eventStream stopped ...")
 }
 
 func (x *eventStream) Receive(ctx Context) {
 	switch msg := ctx.Message().(type) {
-	case *internalmsg.RetryEventRegistrations:
+	case *message.RetryEventRegistrations:
 		x.retryRegistrations()
 	case *message.Subscribe:
 		x.subscribe(ctx, msg)
@@ -79,7 +93,7 @@ func (x *eventStream) subscribe(_ Context, msg *message.Subscribe) {
 		x.sub[msg.EventName] = subscribers
 	}
 	// Update the desired state before synchronizing it with etcd.
-	subscribers[msg.GetActorId()] = newActorRefFromAID(msg.GetActorId(), x.GetSystem())
+	subscribers[msg.GetActorId()] = newActorRefFromAID(msg.GetActorId(), x.System())
 	if first {
 		x.syncEventRegistration(msg.EventName)
 	}
@@ -106,61 +120,61 @@ func (x *eventStream) unsubscribe(_ Context, msg *message.Unsubscribe) {
 func (x *eventStream) broadcastPublish(_ Context, msg proto.Message) {
 	actors := x.getActorsByEventFromEventStream(msg)
 	for _, actorRef := range actors {
-		x.GetSystem().getSender().tell(actorRef, msg)
+		x.System().tell(actorRef, msg)
 	}
 }
 
 func (x *eventStream) onPublish(_ Context, msg proto.Message) {
 	eventName := string(proto.MessageName(msg))
-	sender := x.GetSystem().getSender()
+	sender := x.System()
 	for _, actorRef := range x.sub[eventName] {
 		sender.tell(actorRef, msg)
 	}
 }
 
-func (x *eventStream) watchEventStream() error {
+func (x *eventStream) watchEventStream(ctx context.Context) error {
 	// initial full load + continuous watch, in the provider so this actor stays etcd-free
-	return x.provider.watchEventStream(x.eventStreamPrefix, func(op watchOp, key string, val []byte) {
-		_ = x.parseWatchEventStream(op, key, val)
+	var err error
+	x.stopWatch, err = x.provider.watchEventStream(ctx, x.eventStreamPrefix, func(op watchOp, key string, val []byte) {
+		if err := x.parseWatchEventStream(op, key, val); err != nil {
+			x.Logger().Warn("invalid event subscription", "key", key, "err", err)
+		}
 	})
+	return err
 }
 
 func (x *eventStream) parseWatchEventStream(op watchOp, key string, value []byte) (err error) {
-	//"/$clusterName/event_stream/$eventName/$actor_id"
-	key = strings.TrimPrefix(key, "/")
-	arr := strings.SplitN(key, "/", 4)
-	if len(arr) != 4 {
-		return fmt.Errorf("invalid eventStream, len err, key:%v", key)
+	suffix, ok := strings.CutPrefix(key, x.eventStreamPrefix)
+	eventName, id, found := strings.Cut(suffix, "/")
+	if !ok || !found || eventName == "" {
+		return fmt.Errorf("invalid subscription key %q", key)
 	}
-	eventName := arr[2]
-	nodeId, err := strconv.Atoi(arr[3])
+	nodeId, err := strconv.ParseUint(id, 10, 64)
 	if err != nil {
-		return fmt.Errorf("invalid eventStream, convert to nodeId err, key:%v, err:%v", key, err)
+		return fmt.Errorf("invalid subscription node: %w", err)
 	}
-
 	if op == watchDelete {
 		if actors, ok := x.eventStreamMaps.Get(eventName); ok && actors != nil {
-			actors.Delete(uint64(nodeId))
+			actors.Delete(nodeId)
 		}
-		x.Logger().Warn("event stream key delete, success", "key", key)
+		x.Logger().Debug("event stream key delete, success", "key", key)
 		return nil
 	}
-	actorRef := newActorRefFromAID(string(value), x.GetSystem())
+	actorRef := newActorRefFromAID(string(value), x.System())
 	// newActorRefFromAID never returns nil: a malformed AID yields a ref with empty fields,
 	// so empty kind/name is the only way to detect one.
-	if actorRef.GetKind() == "" || actorRef.GetName() == "" {
+	if actorRef.Kind() == "" || actorRef.Name() == "" {
 		return fmt.Errorf("invalid eventStream, unparsable actor id %q, key:%v", string(value), key)
 	}
 	// GetOrCreate, not Get/nil-check/Set: this is the provider's watch goroutine and
 	// registerEventStream is the actor's, so a racing Set would drop one per-event map.
-	x.eventStreamMaps.GetOrCreate(eventName, safemap.NewRWMap[uint64, ActorRef]).Set(uint64(nodeId), actorRef)
-	x.Logger().Warn("event stream key add, success", "key", key)
+	x.eventStreamMaps.GetOrCreate(eventName, safemap.NewRWMap[uint64, ActorRef]).Set(nodeId, actorRef)
+	x.Logger().Debug("event stream key add, success", "key", key)
 	return nil
 }
 
 func (x *eventStream) getEventNamePath(eventName string) string {
-	str := strings.ReplaceAll(x.eventStreamPrefix+"/"+eventName+"/"+strconv.Itoa(int(x.nodeId)), "//", "/")
-	return str
+	return x.eventStreamPrefix + eventName + "/" + strconv.FormatUint(x.nodeId, 10)
 }
 
 // pendingEventSync contains event keys that have not converged, not a queue of
@@ -170,7 +184,7 @@ func (x *eventStream) syncEventRegistration(event string) {
 	path := x.getEventNamePath(event)
 	var err error
 	if wantRegistered {
-		err = x.provider.registerEventStream(path, x.Self().GetId())
+		err = x.provider.registerEventStream(path, x.Self().ID())
 	} else {
 		// A failed Put may have committed before its response was lost. Always
 		// confirm deletion before forgetting the last subscriber's registration.
@@ -211,7 +225,7 @@ func (x *eventStream) getActorsByEventFromEventStream(event proto.Message) []Act
 func (x *eventStream) retryRegistrations() {
 	defer x.retryPending.Store(false)
 	for event := range x.pendingEventSync {
-		if x.GetSystem().isDraining() {
+		if x.System().isStopping() {
 			x.stopRetry()
 			return
 		}
@@ -223,20 +237,20 @@ func (x *eventStream) updateRetryTimer() {
 		x.stopRetry()
 		return
 	}
-	if x.cancelRetry != nil || x.GetSystem().isDraining() {
+	if x.cancelRetry != nil || x.System().isStopping() {
 		return
 	}
 	// Bind this background callback to the current processor, just like the
 	// write-stream receiver. A late tick must never reach a replacement actor.
-	owner := x.GetSystem().getRegistry().lookup(x.Self().GetId()).(*processorMailBox)
-	tick := &internalmsg.RetryEventRegistrations{}
+	owner := x.executionGate.owner
+	tick := &message.RetryEventRegistrations{}
 	x.cancelRetry = startTimer(time.Second, time.Second, func() {
-		if x.GetSystem().isDraining() || owner.lifecycle.stopRequested.Load() || !x.retryPending.CompareAndSwap(false, true) {
+		if x.System().isStopping() || owner.lifecycle.stopRequested.Load() || !x.retryPending.CompareAndSwap(false, true) {
 			return
 		}
 		// A full mailbox must not leave the pending latch set forever. The next
 		// timer tick retries admission without dropping a business message.
-		if owner.enqueue(newContext(owner.self(), nil, tick, x.GetSystem().nextSnId(), x.GetSystem().getSender())) != ringbuffer.PushOK {
+		if owner.enqueue(newContext(owner.self(), nil, tick, x.System().nextSnId(), x.System())) != ringbuffer.PushOK {
 			x.retryPending.Store(false)
 		}
 	})

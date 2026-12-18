@@ -1,10 +1,11 @@
 package grain
 
 import (
+	"context"
 	"sync/atomic"
 	"testing"
 
-	"github.com/chenxyzl/grain/message"
+	"github.com/chenxyzl/grain/internal/message"
 )
 
 // These drive the real routing path (tellWithSender -> sendToLocal -> registry.get ->
@@ -18,14 +19,14 @@ func (a *sink) Started()            {}
 func (a *sink) PreStop()            {}
 func (a *sink) Receive(ctx Context) {}
 
-func benchSystem(tb testing.TB) (*system, ActorRef, *int64) {
+func benchSystem(tb testing.TB) (*System, ActorRef, *int64) {
 	sys := newTestSystemTB(tb)
 	// producer outruns drainer, so count overflows instead of benchmarking the default WARN log
 	overflow := new(int64)
 	sys.config.deadLetterHandler = func(DeadLetter) { atomic.AddInt64(overflow, 1) }
 	// production-shaped name: ids are ~50 chars, and shard hash cost scales with length
-	ref, err := sys.SpawnNamed(func() IActor { return &sink{} }, "484024768387878912",
-		WithOptsMailboxSize(1024), WithOptsMailboxMaxSize(1<<20))
+	ref, err := sys.SpawnNamed(func() Actor { return &sink{} }, "484024768387878912",
+		WithMailboxSize(1024), WithMailboxMaxSize(1<<20))
 	if err != nil {
 		tb.Fatal(err)
 	}
@@ -54,7 +55,7 @@ func BenchmarkRegistryGet(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for b.Loop() {
-		if sys.registry.lookup(ref.GetId()) == nil {
+		if sys.registry.lookup(ref.ID()) == nil {
 			b.Fatal("missing")
 		}
 	}
@@ -63,7 +64,7 @@ func BenchmarkRegistryGet(b *testing.B) {
 // BenchmarkRingBufferPushPop isolates the mailbox enqueue/dequeue under its mutex.
 func BenchmarkRingBufferPushPop(b *testing.B) {
 	sys, ref, _ := benchSystem(b)
-	proc := sys.registry.lookup(ref.GetId()).(*processorMailBox)
+	proc := sys.registry.lookup(ref.ID()).(*processorMailBox)
 	ctx := newContext(ref, nil, &message.Unsubscribe{EventName: "x"}, 1, sys)
 	b.ReportAllocs()
 	b.ResetTimer()
@@ -77,9 +78,9 @@ func BenchmarkRingBufferPushPop(b *testing.B) {
 // membership change.
 func BenchmarkCalcAddr(b *testing.B) {
 	h := newAddrHash()
-	nodes := make([]tNodeState, 0, 20)
+	nodes := make([]nodeState, 0, 20)
 	for i := range 20 {
-		nodes = append(nodes, tNodeState{
+		nodes = append(nodes, nodeState{
 			NodeId:  uint64(i + 1),
 			Address: "10.10.108." + string(rune('a'+i)) + ":5000" + string(rune('0'+i%10)),
 			Kinds:   []string{"player"},
@@ -88,7 +89,7 @@ func BenchmarkCalcAddr(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for b.Loop() {
-		if h.CalcAddrByKind8Name(nodes, "player", "484024768387878912") == "" {
+		if h.resolveAddress(nodes, "player", "484024768387878912") == "" {
 			b.Fatal("no owner")
 		}
 	}
@@ -108,7 +109,7 @@ func (a *benchReplier) Receive(ctx Context) {
 // BenchmarkAskLocal is the full round trip: correlation id, reply chan, replyRef, send, await.
 func BenchmarkAskLocal(b *testing.B) {
 	sys := newTestSystemTB(b)
-	ref, err := sys.SpawnNamed(func() IActor { return &benchReplier{} }, "484024768387878913")
+	ref, err := sys.SpawnNamed(func() Actor { return &benchReplier{} }, "484024768387878913")
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -116,7 +117,7 @@ func BenchmarkAskLocal(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for b.Loop() {
-		if _, e := NoReentryAsk[*message.Unsubscribe](ref, req); e != nil {
+		if _, e := Ask[*message.Unsubscribe](context.Background(), ref, req); e != nil {
 			b.Fatal(e)
 		}
 	}
@@ -129,6 +130,6 @@ func BenchmarkSpawn(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for b.Loop() {
-		sys.Spawn(func() IActor { return &sink{} })
+		sys.Spawn(func() Actor { return &sink{} })
 	}
 }
