@@ -62,7 +62,14 @@ func (x *providerEtcd) start(startCtx context.Context, fail func(error), cluster
 	lifetime, cancelLife := context.WithCancel(context.Background())
 	detach := context.AfterFunc(startCtx, cancelLife)
 	defer detach()
-	etcdClient, err := clientv3.New(clientv3.Config{Context: lifetime, Endpoints: config.getClusterUrls(), DialTimeout: config.etcdDialTimeout})
+	etcdClient, err := clientv3.New(clientv3.Config{
+		Context:     lifetime,
+		Endpoints:   config.getClusterUrls(),
+		DialTimeout: config.etcdDialTimeout,
+		TLS:         config.etcdTLS,
+		Username:    config.etcdUsername,
+		Password:    config.etcdPassword,
+	})
 	if err != nil {
 		cancelLife()
 		return fmt.Errorf("create etcd client: %w", err)
@@ -105,7 +112,7 @@ func (x *providerEtcd) start(startCtx context.Context, fail func(error), cluster
 	if !detach() || startCtx.Err() != nil {
 		return startCtx.Err()
 	}
-	err = x.register(startCtx, addr)
+	rev, err = x.register(startCtx, addr, rev)
 	if err != nil {
 		return err
 	}
@@ -168,9 +175,21 @@ func (x *providerEtcd) stop(revokeLease bool) {
 }
 
 func (x *providerEtcd) requestContext() (context.Context, context.CancelFunc) {
+	return x.requestContextFrom(nil)
+}
+
+func (x *providerEtcd) requestContextFrom(parent context.Context) (context.Context, context.CancelFunc) {
 	timeout := defaultEtcdRequestTimeout
 	if x.config != nil && x.config.etcdRequestTimeout > 0 {
 		timeout = x.config.etcdRequestTimeout
 	}
-	return context.WithTimeout(x.client.Ctx(), timeout)
+	if parent == nil {
+		return context.WithTimeout(x.client.Ctx(), timeout)
+	}
+	ctx, cancel := context.WithTimeout(parent, timeout)
+	detach := context.AfterFunc(x.client.Ctx(), cancel)
+	return ctx, func() {
+		detach()
+		cancel()
+	}
 }

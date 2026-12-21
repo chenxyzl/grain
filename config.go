@@ -1,9 +1,9 @@
 package grain
 
 import (
+	"crypto/tls"
 	"errors"
 	"log/slog"
-	"slices"
 	"strconv"
 	"time"
 
@@ -27,7 +27,9 @@ const (
 	//subscription hang off — how long peers may route to a dead node. Whole seconds, as Grant takes.
 	defaultEtcdLeaseTTLSecond = 10
 	//defaultGrpcListenAddr: all interfaces, kernel-assigned port, so two nodes can share a host.
-	defaultGrpcListenAddr = ":0"
+	defaultGrpcListenAddr            = ":0"
+	defaultWriteStreamMailboxMaxSize = 16384
+	defaultRegisterBackoff           = 100 * time.Millisecond
 	//actor type
 	defaultActDirect  = "direct"
 	defaultActCluster = "cluster"
@@ -50,20 +52,28 @@ type nodeState struct {
 }
 
 type config struct {
-	clusterName        string
-	version            string
-	clusterUrls        []string
-	askTimeout         time.Duration
-	shutdownTimeout    time.Duration
-	etcdDialTimeout    time.Duration
-	etcdRequestTimeout time.Duration
-	etcdLeaseTTLSecond int64
-	grpcListenAddr     string
-	dialOptions        []grpc.DialOption
-	callOptions        []grpc.CallOption
-	kinds              map[string]kindConfig
-	state              nodeState
-	deadLetterHandler  DeadLetterHandler
+	clusterName               string
+	version                   string
+	clusterUrls               []string
+	askTimeout                time.Duration
+	shutdownTimeout           time.Duration
+	etcdDialTimeout           time.Duration
+	etcdRequestTimeout        time.Duration
+	etcdLeaseTTLSecond        int64
+	etcdTLS                   *tls.Config
+	etcdUsername              string
+	etcdPassword              string
+	grpcListenAddr            string
+	grpcAdvertiseAddr         string
+	dialOptions               []grpc.DialOption
+	callOptions               []grpc.CallOption
+	serverOptions             []grpc.ServerOption
+	writeStreamMailboxMaxSize int
+	clusterRegisterAttempts   int
+	clusterRegisterBackoff    time.Duration
+	kinds                     map[string]kindConfig
+	state                     nodeState
+	deadLetterHandler         DeadLetterHandler
 	//logger, when non-nil, is what the system derives its loggers from instead of slog.Default().
 	logger *slog.Logger
 }
@@ -72,14 +82,17 @@ func buildConfig(clusterName string, opts ...Option) (*config, error) {
 	conf := &config{
 		clusterName: clusterName,
 
-		askTimeout:         defaultAskTimeout,
-		shutdownTimeout:    defaultShutdownTimeout,
-		etcdDialTimeout:    defaultEtcdDialTimeout,
-		etcdRequestTimeout: defaultEtcdRequestTimeout,
-		etcdLeaseTTLSecond: defaultEtcdLeaseTTLSecond,
-		grpcListenAddr:     defaultGrpcListenAddr,
-		kinds:              make(map[string]kindConfig),
-		dialOptions:        []grpc.DialOption{grpc.WithTransportCredentials(insecure.NewCredentials())},
+		askTimeout:                defaultAskTimeout,
+		shutdownTimeout:           defaultShutdownTimeout,
+		etcdDialTimeout:           defaultEtcdDialTimeout,
+		etcdRequestTimeout:        defaultEtcdRequestTimeout,
+		etcdLeaseTTLSecond:        defaultEtcdLeaseTTLSecond,
+		grpcListenAddr:            defaultGrpcListenAddr,
+		writeStreamMailboxMaxSize: defaultWriteStreamMailboxMaxSize,
+		clusterRegisterAttempts:   defaultRegisterTimes,
+		clusterRegisterBackoff:    defaultRegisterBackoff,
+		kinds:                     make(map[string]kindConfig),
+		dialOptions:               []grpc.DialOption{grpc.WithTransportCredentials(insecure.NewCredentials())},
 	}
 	for _, f := range opts {
 		if f == nil {
@@ -96,15 +109,6 @@ func buildConfig(clusterName string, opts ...Option) (*config, error) {
 func (x *config) init(addr string, nodeId uint64) nodeState {
 	x.state = nodeState{NodeId: nodeId, Address: addr, Time: time.Now().Format(time.DateTime), Version: x.version, Kinds: x.getKinds()}
 	return x.state
-}
-
-func WithVersion(version string) Option {
-	return func(c *config) error { c.version = version; return nil }
-}
-
-func WithEtcdEndpoints(endpoints ...string) Option {
-	urls := slices.Clone(endpoints)
-	return func(c *config) error { c.clusterUrls = urls; return nil }
 }
 
 func (x *config) getKinds() []string {

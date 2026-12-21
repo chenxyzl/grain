@@ -222,3 +222,56 @@ func TestRpcServerLogger(t *testing.T) {
 		t.Fatal("missing default logger")
 	}
 }
+
+func TestStartExplicitAdvertiseAddrAndServerOptions(t *testing.T) {
+	t.Run("explicit host and port", func(t *testing.T) {
+		svc := NewRpcServer(func(*Envelope) {}, "127.0.0.1:0", nil, nil, grpc.MaxRecvMsgSize(8<<20))
+		svc.SetAdvertiseAddr("203.0.113.5:19000")
+		if err := svc.Start(); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer func() { _ = svc.Stop() }()
+		if svc.Addr() != "203.0.113.5:19000" {
+			t.Fatalf("Addr() = %q, want 203.0.113.5:19000", svc.Addr())
+		}
+	})
+
+	t.Run("explicit host with port 0 adopts bound port", func(t *testing.T) {
+		svc := NewRpcServer(func(*Envelope) {}, "127.0.0.1:0", nil, nil)
+		svc.SetAdvertiseAddr("203.0.113.5:0")
+		if err := svc.Start(); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer func() { _ = svc.Stop() }()
+		host, port, err := net.SplitHostPort(svc.Addr())
+		if err != nil {
+			t.Fatalf("SplitHostPort: %v", err)
+		}
+		if host != "203.0.113.5" || port == "0" || port == "" {
+			t.Fatalf("unexpected advertised addr %q", svc.Addr())
+		}
+	})
+
+	t.Run("leading-zero port is normalized", func(t *testing.T) {
+		svc := NewRpcServer(func(*Envelope) {}, "127.0.0.1:0", nil, nil)
+		svc.SetAdvertiseAddr("203.0.113.5:080")
+		if err := svc.Start(); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer func() { _ = svc.Stop() }()
+		if svc.Addr() != "203.0.113.5:80" {
+			t.Fatalf("Addr() = %q, want 203.0.113.5:80", svc.Addr())
+		}
+	})
+
+	t.Run("invalid advertise ports are rejected", func(t *testing.T) {
+		for _, bad := range []string{"127.0.0.1:", "127.0.0.1:abc", "127.0.0.1:-1", "127.0.0.1:65536", "[::1]:99999"} {
+			svc := NewRpcServer(func(*Envelope) {}, "127.0.0.1:0", nil, nil)
+			svc.SetAdvertiseAddr(bad)
+			if err := svc.Start(); err == nil {
+				_ = svc.Stop()
+				t.Errorf("Start accepted invalid advertise addr %q", bad)
+			}
+		}
+	})
+}

@@ -29,12 +29,12 @@ const registerRounds = 16
 // setTxn's create-only compare, so a stale view costs a round, never a duplicate id. The
 // candidate is RANDOM, not lowest-free: nodes booting together read near-identical snapshots,
 // so lowest-free would aim them all at the same id and make the retry chain O(N) again.
-func (x *providerEtcd) register(startCtx context.Context, addr string) error {
+func (x *providerEtcd) register(startCtx context.Context, addr string, rev int64) (int64, error) {
 	for round := 0; round < registerRounds; round++ {
 		free := x.freeNodeIds()
 		if len(free) == 0 {
 			// not a lost race but an operational limit: uuid's node field is 10 bits
-			return fmt.Errorf("register node to etcd error: all %d node ids are in use",
+			return 0, fmt.Errorf("register node to etcd error: all %d node ids are in use",
 				uuid.MaxNodeMax())
 		}
 		id := free[rand.IntN(len(free))]
@@ -44,16 +44,18 @@ func (x *providerEtcd) register(startCtx context.Context, addr string) error {
 		ok, err := x.createRegistration(startCtx, key, state)
 		// Never switch IDs on an ambiguous commit. Startup rollback revokes this lease.
 		if err != nil {
-			return fmt.Errorf("register member %s: %w", key, err)
+			return 0, fmt.Errorf("register member %s: %w", key, err)
 		}
 		if !ok {
 			// Another member won this ID.
 			if startCtx.Err() != nil {
-				return startCtx.Err()
+				return 0, startCtx.Err()
 			}
-			if _, err := x.loadMembers(); err != nil {
-				return err
+			nextRev, err := x.loadMembers()
+			if err != nil {
+				return 0, err
 			}
+			rev = nextRev
 			continue
 		}
 		// Add ourselves now instead of waiting for our own watch event: resolveAddress
@@ -62,9 +64,9 @@ func (x *providerEtcd) register(startCtx context.Context, addr string) error {
 		x.logger = x.logger.With("node", id)
 		x.logger.Info("register node to etcd success", "key", key, "val", state,
 			"rounds", round+1)
-		return nil
+		return rev, nil
 	}
-	return fmt.Errorf("register node to etcd error: lost the id race %d times running",
+	return 0, fmt.Errorf("register node to etcd error: lost the id race %d times running",
 		registerRounds)
 }
 
@@ -84,8 +86,8 @@ func (x *providerEtcd) freeNodeIds() []uint64 {
 }
 
 // loadMembers does the single Get of the member prefix that both the free-id search and the
-// watch are built on, filling nodeMap from it. Returns the snapshot revision so the watch can
-// anchor at rev+1 and miss nothing in between.
+// watch are built on, replacing nodeMap from it so departed nodes cannot linger across retries
+// or watch-recovery reloads. Returns the snapshot revision so the watch anchors at rev+1.
 func (x *providerEtcd) loadMembers() (int64, error) {
 	ctx, cancel := x.requestContext()
 	defer cancel()
@@ -96,6 +98,10 @@ func (x *providerEtcd) loadMembers() (int64, error) {
 	// One lock and one snapshot rebuild for the whole batch, not per key: republishing per key
 	// would be O(members^2) and would briefly expose half-loaded node sets.
 	x.nodeChangeLocker.Lock()
+	x.nodeMap = make(map[string]nodeState, len(rsp.Kvs))
+	if len(rsp.Kvs) == 0 {
+		x.localProviderVersion.Add(1)
+	}
 	for _, kv := range rsp.Kvs {
 		x.applyMemberLocked(mvccpb.PUT, string(kv.Key), kv.Value)
 	}
@@ -105,33 +111,58 @@ func (x *providerEtcd) loadMembers() (int64, error) {
 }
 
 // watchMembers starts the member watch at rev+1, rev being loadMembers()'s snapshot revision.
+// Watch responses are applied in a single locked batch, and watch loss/compaction triggers a
+// full snapshot reload + watch re-establishment before escalating to system shutdown.
 func (x *providerEtcd) watchMembers(ctx context.Context, rev int64) error {
 	wch, cancel, err := x.openWatch(ctx, x.config.getMemberPrefix(), rev)
 	if err != nil {
 		return err
 	}
 	x.workers.Go(func() {
-		defer cancel()
-		for v := range wch {
-			// A terminated watch is TERMINAL: one response with Err() set, then the channel closes.
-			// Falling through would freeze this node's member set and misroute silently, which is
-			// worse than being down, so escalate. `stopping`-guarded: our teardown looks identical.
-			if err := v.Err(); err != nil {
+		for {
+			var watchErr error
+			for v := range wch {
+				if err := v.Err(); err != nil {
+					watchErr = err
+					break
+				}
+				if len(v.Events) == 0 {
+					continue
+				}
+				x.nodeChangeLocker.Lock()
+				for _, kv := range v.Events {
+					x.applyMemberLocked(kv.Type, string(kv.Kv.Key), kv.Kv.Value)
+				}
+				x.publishNodesLocked()
+				x.nodeChangeLocker.Unlock()
+				if x.clusterMemberChangedListener != nil {
+					x.clusterMemberChangedListener()
+				}
+			}
+			cancel()
+			if x.stopping.Load() || x.client.Ctx().Err() != nil {
+				return
+			}
+			x.logger.Warn("member watch lost, reloading member snapshot", "err", watchErr)
+			nextRev, err := x.loadMembers()
+			if err != nil {
 				if !x.stopping.Load() {
-					x.logger.Error("member watch terminated by etcd, stopping system to avoid routing on a stale member set",
-						"canceled", v.Canceled, "err", err)
+					x.logger.Error("member watch recovery failed to reload snapshot, stopping system", "err", err)
 					x.stopSystemOnWatchLoss()
 				}
 				return
 			}
-			for _, kv := range v.Events {
-				x.parseWatch(kv.Type, string(kv.Kv.Key), kv.Kv.Value)
+			wch, cancel, err = x.openWatch(x.client.Ctx(), x.config.getMemberPrefix(), nextRev)
+			if err != nil {
+				if !x.stopping.Load() {
+					x.logger.Error("member watch recovery failed to reopen watch, stopping system", "err", err)
+					x.stopSystemOnWatchLoss()
+				}
+				return
 			}
-			x.clusterMemberChangedListener()
-		}
-		if !x.stopping.Load() {
-			x.logger.Error("member watch channel closed unexpectedly, stopping system to avoid routing on a stale member set")
-			x.stopSystemOnWatchLoss()
+			if x.clusterMemberChangedListener != nil {
+				x.clusterMemberChangedListener()
+			}
 		}
 	})
 	return nil
@@ -139,8 +170,6 @@ func (x *providerEtcd) watchMembers(ctx context.Context, rev int64) error {
 
 // stopSystemOnWatchLoss escalates an unrecoverable loss of the member watch. Guarded by
 // `stopping` so a teardown-induced close does not try to stop the system again.
-// TODO: re-establish it instead (fresh Get + Watch, rebuilding nodeMap from scratch so departed
-// nodes do not linger).
 func (x *providerEtcd) stopSystemOnWatchLoss() {
 	if x.stopping.Load() {
 		return

@@ -164,7 +164,7 @@ func TestReplyFastPathPreservesRouting(t *testing.T) {
 		waiter := sys.registerAsk(id)
 		ctx := newContext(actor, newReplyRef(id, sys.addr, sys), nil, id, sys)
 		ctx.Reply(response)
-		if receiveTestValue(t, waiter) != response || sys.pending.replies.Has(id) {
+		if receiveTestValue(t, waiter) != response || sys.pending.has(id) {
 			t.Fatal("local reply was not delivered and removed")
 		}
 		ctx.Reply(response) // duplicate must not fill the completed waiter again

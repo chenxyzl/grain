@@ -2,6 +2,8 @@ package grain
 
 import (
 	"strconv"
+
+	"google.golang.org/protobuf/proto"
 )
 
 type actorIdWrapper struct {
@@ -12,45 +14,54 @@ type actorIdWrapper struct {
 }
 
 func newDirectActorRef(kind string, name string, addr string, system *System) ActorRef {
-	ret := &actorIdWrapper{
+	return &actorIdWrapper{
+		cacheParse: cacheParse{
+			d8c:        defaultActDirect,
+			kind:       kind,
+			name:       name,
+			directAddr: addr,
+		},
 		fullPath: defaultActDirect + "/" + kind + "/" + name + "@" + addr,
 		system:   system,
 	}
-	ret.parseCache()
-	return ret
 }
 
 func newClusterActorRef(kind string, name string, system *System) ActorRef {
-	ret := &actorIdWrapper{
+	return &actorIdWrapper{
+		cacheParse: cacheParse{
+			d8c:  defaultActCluster,
+			kind: kind,
+			name: name,
+		},
 		fullPath: defaultActCluster + "/" + kind + "/" + name,
 		system:   system,
 	}
-	ret.parseCache()
-	return ret
 }
 
 func newActorRefFromAID(aid string, system *System) ActorRef {
-	ret := &actorIdWrapper{
+	typ, kind, name, directAddr := parseCache(aid)
+	return &actorIdWrapper{
+		cacheParse: cacheParse{
+			d8c:        typ,
+			kind:       kind,
+			name:       name,
+			directAddr: directAddr,
+		},
 		fullPath: aid,
 		system:   system,
-	}
-	ret.parseCache()
-	return ret
-}
-
-func (x *actorIdWrapper) parseCache() {
-	typ, kind, name, directAddr := parseCache(x.fullPath)
-	x.cacheParse = cacheParse{
-		d8c:        typ,
-		kind:       kind,
-		name:       name,
-		directAddr: directAddr,
 	}
 }
 
 func (x *actorIdWrapper) ID() string { return x.fullPath }
 
 func (x *actorIdWrapper) String() string { return x.fullPath }
+
+func (x *actorIdWrapper) ownerSystem() *System { return x.system }
+
+// Tell is a fire-and-forget send to this actor.
+func (x *actorIdWrapper) Tell(msg proto.Message) {
+	x.system.tell(x, msg)
+}
 
 func (x *actorIdWrapper) isDirect() bool { return x.d8c == defaultActDirect }
 

@@ -1,4 +1,5 @@
 **.log
 **.exe
 **.test
+__debug_bin*
 .vscode/

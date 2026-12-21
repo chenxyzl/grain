@@ -20,11 +20,13 @@ var (
 // mu protects startup and shutdown transitions. The cleanup owner alone
 // publishes stopped. Readers acquire initialized resources via current().
 type systemLifecycle struct {
-	mu          sync.Mutex
-	phase       atomic.Uint32
-	cancelStart context.CancelCauseFunc
-	done        chan struct{}
-	stopErr     error // read only after done closes
+	mu             sync.Mutex
+	phase          atomic.Uint32
+	cancelStart    context.CancelCauseFunc
+	stopping       chan struct{} // closed once upon entering Stopping/Draining/Stopped
+	stoppingClosed bool
+	done           chan struct{}
+	stopErr        error // read only after done closes
 }
 
 type systemPhase uint32
@@ -40,6 +42,35 @@ const (
 
 func (l *systemLifecycle) current() systemPhase   { return systemPhase(l.phase.Load()) }
 func (l *systemLifecycle) setPhase(p systemPhase) { l.phase.Store(uint32(p)) }
+
+func (l *systemLifecycle) closeStoppingLocked() {
+	if l.stopping != nil && !l.stoppingClosed {
+		l.stoppingClosed = true
+		close(l.stopping)
+	}
+}
+
+func (l *systemLifecycle) markStopping() {
+	l.mu.Lock()
+	l.closeStoppingLocked()
+	l.mu.Unlock()
+}
+
+var closedChan = func() chan struct{} {
+	ch := make(chan struct{})
+	close(ch)
+	return ch
+}()
+
+func (x *System) stoppingChan() <-chan struct{} {
+	if x.lifecycle.stopping != nil {
+		return x.lifecycle.stopping
+	}
+	if x.isStopping() {
+		return closedChan
+	}
+	return nil
+}
 
 func (p systemPhase) isStopping() bool {
 	switch p {
@@ -69,6 +100,9 @@ func (x *System) admissionError() error {
 
 // Start owns partial resources until commitStart publishes them or requests rollback.
 func (l *systemLifecycle) beginStart(ctx context.Context) (context.Context, error) {
+	if ctx == nil {
+		return nil, errors.New("grain: nil context")
+	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	phase := l.current()
@@ -90,10 +124,13 @@ func (l *systemLifecycle) commitStart(startup context.Context, err error, initia
 	cancel := l.cancelStart
 	l.cancelStart = nil
 	if cause := context.Cause(startup); cause != nil {
-		err = fmt.Errorf("start system: %w", cause)
+		if err == nil || errors.Is(cause, ErrSystemStopping) {
+			err = fmt.Errorf("start system: %w", cause)
+		}
 	}
 	if err != nil {
 		l.setPhase(systemStopping)
+		l.closeStoppingLocked()
 	} else {
 		l.setPhase(systemRunning)
 	}
@@ -131,7 +168,10 @@ func (x *System) startServices(startup context.Context, initialized <-chan struc
 		if x.lifecycle.current().servicesAvailable() {
 			x.recvEnvelope(e)
 		}
-	}, x.config.grpcListenAddr, x.fail, x.Logger())
+	}, x.config.grpcListenAddr, x.fail, x.Logger(), x.config.serverOptions...)
+	if x.config.grpcAdvertiseAddr != "" {
+		x.rpcService.SetAdvertiseAddr(x.config.grpcAdvertiseAddr)
+	}
 	if err := x.rpcService.Start(); err != nil {
 		return false, fmt.Errorf("start RPC server: %w", err)
 	}
@@ -177,6 +217,9 @@ func (x *System) Done() <-chan struct{} { return x.lifecycle.done }
 // Shutdown initiates cleanup once. Cancellation stops this caller's wait.
 // Cleanup continues with the configured drain deadlines and lease safeguards.
 func (x *System) Shutdown(ctx context.Context) error {
+	if ctx == nil {
+		return errors.New("grain: nil context")
+	}
 	x.beginShutdown(nil)
 	select {
 	case <-x.lifecycle.done:
@@ -208,6 +251,7 @@ func (x *System) beginShutdown(cause error) {
 	} else {
 		x.lifecycle.setPhase(systemStopping)
 	}
+	x.lifecycle.closeStoppingLocked()
 	if phase == systemStarting {
 		// Start still owns partially constructed resources and will unwind them.
 		if cause == nil {
@@ -220,12 +264,12 @@ func (x *System) beginShutdown(cause error) {
 }
 
 func (x *System) cleanup(cause error, providerStarted bool) {
-	drained := x.stopActors()
-	if !drained {
+	businessDrained, allDrained := x.drainAllActors()
+	if !allDrained {
 		cause = errors.Join(cause, ErrDrainTimeout)
 	}
 	if providerStarted && x.clusterProvider != nil {
-		x.clusterProvider.stop(drained)
+		x.clusterProvider.stop(businessDrained)
 	}
 	if x.rpcService != nil {
 		cause = errors.Join(cause, x.rpcService.Stop())

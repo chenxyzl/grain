@@ -83,7 +83,7 @@ func TestExpiredLeaseCannotRemoveReplacementData(t *testing.T) {
 	}
 	event := cfg.getEventStreamWatchPath() + "test.Event/1"
 	write := func(p *providerEtcd, v string) {
-		if err := p.registerEventStream(event, v); err != nil {
+		if err := p.registerEventStream(ctx, event, v); err != nil {
 			t.Fatal(err)
 		}
 		if err := p.setNodeExtData("k", v); err != nil {
@@ -91,7 +91,7 @@ func TestExpiredLeaseCannotRemoveReplacementData(t *testing.T) {
 		}
 	}
 	remove := func(p *providerEtcd) {
-		if err := p.unregisterEventStream(event); err != nil {
+		if err := p.unregisterEventStream(ctx, event); err != nil {
 			t.Fatal(err)
 		}
 		if err := p.removeNodeExtData("k"); err != nil {

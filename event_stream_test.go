@@ -62,7 +62,10 @@ type eventStreamProvider struct {
 	keys map[string]string
 }
 
-func (p *eventStreamProvider) registerEventStream(path string, val string) error {
+func (p *eventStreamProvider) registerEventStream(ctx context.Context, path string, val string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.keys == nil {
@@ -71,7 +74,10 @@ func (p *eventStreamProvider) registerEventStream(path string, val string) error
 	p.keys[path] = val
 	return nil
 }
-func (p *eventStreamProvider) unregisterEventStream(path string) error {
+func (p *eventStreamProvider) unregisterEventStream(ctx context.Context, path string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	delete(p.keys, path)

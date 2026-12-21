@@ -1,13 +1,25 @@
 package grain
 
 import (
+	"crypto/tls"
 	"errors"
 	"log/slog"
+	"net"
 	"slices"
+	"strconv"
 	"time"
 
 	"google.golang.org/grpc"
 )
+
+func WithVersion(version string) Option {
+	return func(c *config) error { c.version = version; return nil }
+}
+
+func WithEtcdEndpoints(endpoints ...string) Option {
+	urls := slices.Clone(endpoints)
+	return func(c *config) error { c.clusterUrls = urls; return nil }
+}
 
 func WithAskTimeout(d time.Duration) Option {
 	return func(config *config) error {
@@ -135,6 +147,87 @@ func WithLogger(l *slog.Logger) Option {
 func WithDeadLetter(h DeadLetterHandler) Option {
 	return func(config *config) error {
 		config.deadLetterHandler = h
+		return nil
+	}
+}
+
+// WithGRPCAdvertiseAddr sets an explicit host:port advertised to peers (for NAT, Docker, or
+// Kubernetes port mappings). Port must be a decimal uint16 (0..65535); port "0" adopts the
+// actual bound listen port at Start().
+func WithGRPCAdvertiseAddr(addr string) Option {
+	return func(config *config) error {
+		if addr == "" {
+			return errors.New(`grain: WithGRPCAdvertiseAddr needs a host:port, got ""`)
+		}
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return errors.New("grain: WithGRPCAdvertiseAddr invalid host:port: " + err.Error())
+		}
+		if host == "" || host == "0.0.0.0" || host == "::" {
+			return errors.New("grain: WithGRPCAdvertiseAddr requires an explicit non-wildcard host")
+		}
+		if port == "" {
+			return errors.New("grain: WithGRPCAdvertiseAddr requires a numeric port (0..65535)")
+		}
+		if _, err := strconv.ParseUint(port, 10, 16); err != nil {
+			return errors.New("grain: WithGRPCAdvertiseAddr invalid port " + port + ": must be 0..65535")
+		}
+		config.grpcAdvertiseAddr = addr
+		return nil
+	}
+}
+
+// WithGRPCServerOptions appends server options to the node's inbound gRPC server (e.g. TLS
+// credentials, MaxRecvMsgSize, or keepalive parameters).
+func WithGRPCServerOptions(serverOptions ...grpc.ServerOption) Option {
+	serverOptions = slices.Clone(serverOptions)
+	return func(config *config) error {
+		config.serverOptions = append(config.serverOptions, serverOptions...)
+		return nil
+	}
+}
+
+// WithEtcdTLS configures TLS for the etcd client connection.
+func WithEtcdTLS(tlsConfig *tls.Config) Option {
+	return func(config *config) error {
+		config.etcdTLS = tlsConfig
+		return nil
+	}
+}
+
+// WithEtcdAuth configures username/password authentication for the etcd client connection.
+func WithEtcdAuth(username, password string) Option {
+	return func(config *config) error {
+		config.etcdUsername = username
+		config.etcdPassword = password
+		return nil
+	}
+}
+
+// WithWriteStreamMailboxMaxSize sets the maximum mailbox capacity for each outbound peer
+// write_stream actor (default 16384). Must be at least the default initial mailbox size (8).
+func WithWriteStreamMailboxMaxSize(size int) Option {
+	return func(config *config) error {
+		if size < defaultMailboxInitSize {
+			return errors.New("grain: WithWriteStreamMailboxMaxSize must be >= 8")
+		}
+		config.writeStreamMailboxMaxSize = size
+		return nil
+	}
+}
+
+// WithClusterRegisterRetry configures the maximum attempts and initial exponential backoff
+// used when acquiring a cluster grain's etcd single-activation lock (default 3 attempts, 100ms).
+func WithClusterRegisterRetry(attempts int, initialBackoff time.Duration) Option {
+	return func(config *config) error {
+		if attempts < 1 {
+			return errors.New("grain: WithClusterRegisterRetry requires attempts >= 1")
+		}
+		if initialBackoff <= 0 {
+			return errors.New("grain: WithClusterRegisterRetry requires a positive initial backoff")
+		}
+		config.clusterRegisterAttempts = attempts
+		config.clusterRegisterBackoff = initialBackoff
 		return nil
 	}
 }

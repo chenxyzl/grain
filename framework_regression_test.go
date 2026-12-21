@@ -115,7 +115,9 @@ func TestAskCancellationReleasesPending(t *testing.T) {
 	if err := receiveTestValue(t, done); !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
 	}
-	s.pending.replies.IterCb(func(_ uint64, _ chan proto.Message) { t.Error("canceled request retained") })
+	if s.pending.count() != 0 {
+		t.Error("canceled request retained")
+	}
 }
 
 func TestTimerOwnershipEndsWithActivation(t *testing.T) {

@@ -23,15 +23,15 @@ Use Go 1.27 with a local checkout. The workspace links the library and example m
   through it: `x.Self().Tell(m)`, `x.Self().ID()`. `BaseActor` no longer embeds
   `ActorRef`, so a user actor is not itself an `ActorRef` any more.
 - `ctx.Reply(msg)` — reply to the current request (inside `Receive`).
-- `x.Ask[T](target, msg)` — **reentrant** blocking request/reply, usable from inside
-  `Receive` (method on `BaseActor`). While it waits, the actor yields its turn so
+- `x.Ask[T](target, msg)` / `x.AskContext[T](ctx, target, msg)` — **reentrant** blocking request/reply, usable from inside
+  `Receive` (methods on `BaseActor`). While it waits, the actor yields its turn so
   other messages (including a reply looping back to itself) are processed, then
   resumes — no deadlock, still single-threaded. Returns `(T, error)`.
   `T` is the expected reply type and must be written explicitly, as it cannot be
-  inferred from the arguments.
+  inferred from the arguments. When `ctx` has a deadline, it governs the wait; otherwise `WithAskTimeout` applies.
 - `grain.Ask[T](ctx, target, msg)` — blocking request/reply for **non-actor**
   callers (e.g. `main`, a client). NOT reentrant — do not call from inside an
-  actor's `Receive`/`Started`. Returns `(T, error)`.
+  actor's `Receive`/`Started`. Returns `(T, error)`. Honors `ctx`'s deadline when set (returning `context.DeadlineExceeded` on timeout); otherwise applies `WithAskTimeout` (returning `grain.ErrAskTimeout`).
 
 Match failures with `errors.Is(err, grain.ErrActorNotFound)`, `grain.ErrAskTimeout` or `grain.ErrSystemStopping`. Use `ctx.ReplyError(err)` to reply with an error. Canceling an external Ask stops the wait. A delivered message may still execute.
 
@@ -60,24 +60,26 @@ Passed to `NewSystem(clusterName, opts...)`.
 | `WithKind(name, producer, opts...)` | — | registers a cluster actor kind |
 | `WithAskTimeout(d)` | `3s` | how long a blocking `Ask` waits for its reply |
 | `WithShutdownTimeout(d)` | `10s` | one budget for ordinary actors, another shared by late actors, event stream and writers |
-| `WithGRPCListenAddr(addr)` | `":0"` | host:port the node's grpc server binds. Also decides what peers are told to dial: a specific host is advertised as given, a wildcard is advertised as the top inner IP (loopback if there is none). Default means kernel-assigned port, so two nodes can share a host |
+| `WithGRPCListenAddr(addr)` | `":0"` | host:port the node's grpc server binds. When `WithGRPCAdvertiseAddr` is unset, also decides what peers dial: a specific host is advertised as given, a wildcard as the top inner IP (loopback if none). Default means kernel-assigned port, so two nodes can share a host |
+| `WithGRPCAdvertiseAddr(addr)` | — | explicit host:port advertised to peers (for NAT / container port mapping; port `0` adopts the bound port) |
+| `WithGRPCServerOptions(...)` | — | appends server options for the inbound gRPC server (e.g. TLS credentials, `MaxRecvMsgSize`, keepalive) |
 | `WithEtcdLeaseTTL(d)` | `10s` | Positive whole seconds only. TTL of the lease this node's member key hangs off — the worst-case window in which peers keep routing to a node that died without unregistering |
 | `WithEtcdDialTimeout(d)` | `10s` | bounds the initial etcd connect and the lease revoke on shutdown |
+| `WithEtcdTLS(cfg)` / `WithEtcdAuth(u, p)` | — | configures TLS and username/password authentication for the etcd client |
+| `WithWriteStreamMailboxMaxSize(n)` | `16384` | max mailbox capacity per outbound peer `write_stream` actor |
+| `WithClusterRegisterRetry(n, d)` | `3, 100ms` | max attempts and initial exponential backoff when acquiring a cluster grain activation lock |
 | `WithGRPCDialOptions(...)` | insecure creds | **appends** dial options for outbound peer streams |
 | `WithGRPCCallOptions(...)` | — | appends call options for outbound peer streams |
 | `WithLogger(l)` | `slog.Default()`, read at `Start(ctx)` | the logger the system, the cluster provider and every actor derive from. |
 | `WithDeadLetter(h)` | log at WARN | handler for undeliverable messages (mailbox overflow, send to a stopped actor). Runs on the sender's goroutine — keep it fast |
 
+Actor options include `WithMailboxSize`, `WithMailboxMaxSize`, `WithStopFirst`, `WithKindName`, and `WithIdleTimeout(d)` for automatic idle passivation (measured with a monotonic clock and following normal `Poison` semantics; actor-scoped `BaseActor` timers are canceled on passivation — use `System.ScheduleOnce`/`ScheduleRepeated` for cross-activation timers). Runtime inspection is available via `System.Addr()`, `Members()`, `ActorCount()`, `PendingAskCount()`, and `LookupNodeExtData(subKey)`.
+
 Use `grain.WithLogger(grain.NewLogger("./game.log", slog.LevelInfo))` to rotate logs for one system.
 
 Local actors default to `local`. Use `WithKindName("player")` for a custom kind. Explicitly specifying `local`, `system`, `reply` or `write_stream` returns `grain.ErrInvalidName`. Register cluster kinds with `WithKind`.
 
-`Start` waits for RPC, membership and event subscription watches to initialize. On failure it rolls back resources and returns an error. Applications should report that error and exit. If the event watch drops, the system reloads its snapshot and shuts down if recovery fails. `WatchNodeExtData` matches a complete subkey. An empty key selects all subkeys.
-
-
-> A node behind NAT or a container port mapping is not covered by
-> `WithGRPCListenAddr`: the reachable address is not one the process can observe.
-> A separate advertise address does not exist yet.
+`Start` waits for RPC, membership and event subscription watches to initialize. On failure it rolls back resources and returns an error. Applications should report that error and exit. If either the membership or event watch drops, the system reloads its snapshot and re-establishes the watch, shutting down if recovery fails. `WatchNodeExtData` matches a complete subkey (empty key selects all subkeys) and populates `Key`, `SubKey`, `NodeID`, and `Value`.
 
 # Example:
 

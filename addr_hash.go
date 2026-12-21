@@ -49,6 +49,26 @@ func fmix32(h uint32) uint32 {
 	return h
 }
 
+// resolveAddressFromAddrs picks the owning address among pre-filtered candidate addresses
+// (all non-empty and hosting the target kind). Same rendezvous score and tie-break as
+// resolveAddress, avoiding per-call slices.Contains and 80B nodeState scans.
+func (x *addrHash) resolveAddressFromAddrs(addrs []string, name string) string {
+	if len(addrs) == 0 {
+		return ""
+	}
+	nameHash := fnv32aStart(name)
+	var maxScore uint32
+	var maxAddr string
+	for _, addr := range addrs {
+		score := fmix32(fnv32aAdd(nameHash, addr))
+		if score > maxScore || (score == maxScore && (maxAddr == "" || addr < maxAddr)) {
+			maxScore = score
+			maxAddr = addr
+		}
+	}
+	return maxAddr
+}
+
 // resolveAddress picks the node owning (kind, name) by rendezvous hashing: highest
 // fmix32(fnv32a(name+address)) wins, so a membership change only moves the departed node's
 // keys. Single pass, zero allocation.

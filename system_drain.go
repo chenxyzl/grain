@@ -25,14 +25,21 @@ func phaseOf(v process) drainPhase {
 }
 
 // stopActors reports whether every phase drained within its budget.
-//
-// That result is load-bearing, not informational. Every grain's single-activation lock hangs off
-// this node's etcd lease, so revoking the lease while an activation is still running frees its
-// lock — a peer then activates the same grain and the two write the same state (lost update), no
-// network partition needed. A member key left behind for one lease TTL is the strictly lesser
-// evil, so a false result must suppress the revoke.
 func (x *System) stopActors() bool {
+	_, allDrained := x.drainAllActors()
+	return allDrained
+}
+
+// drainAllActors returns (businessDrained, allDrained).
+//
+// businessDrained is load-bearing for etcd lease revocation: every grain's single-activation
+// lock hangs off this node's lease, so revoking while a business actor is still running would
+// let a peer double-activate the grain. A stalled outbound write stream to a dead peer does not
+// hold any grain activation, so writers timing out alone must not suppress lease revocation.
+func (x *System) drainAllActors() (businessDrained bool, allDrained bool) {
 	x.Logger().Info("stop all actors begin")
+	// Unblock any in-flight cluster registration backoff waiting for shutdown.
+	x.lifecycle.markStopping()
 	// Refuse on-demand activation from here on: grpc still listens (stopped only after this
 	// returns), so inbound envelopes would spawn actors nothing poisons.
 	x.registry.closeRegistration()
@@ -44,25 +51,31 @@ func (x *System) stopActors() bool {
 		group := phaseOf(p)
 		groups[group] = append(groups[group], p)
 	})
-	drained := true
+	businessDrained = true
 	// Preserve the original two budgets. Late actors and infrastructure share one.
 	if !x.drainPhase(business, groups[business], time.Now().Add(x.config.shutdownTimeout)) {
-		drained = false
+		businessDrained = false
 	}
 	deadline := time.Now().Add(x.config.shutdownTimeout)
-	for _, phase := range []drainPhase{lateBusiness, events, writers} {
-		if !x.drainPhase(phase, groups[phase], deadline) {
-			drained = false
-		}
+	if !x.drainPhase(lateBusiness, groups[lateBusiness], deadline) {
+		businessDrained = false
 	}
-	if drained {
+	eventsDrained := x.drainPhase(events, groups[events], deadline)
+	writersDrained := x.drainPhase(writers, groups[writers], deadline)
+	allDrained = businessDrained && eventsDrained && writersDrained
+	if allDrained {
 		x.Logger().Info("stop all actors success")
-		return true
+		return true, true
 	}
-	x.Logger().Error("stop all actors INCOMPLETE: actors are still running, so this node will " +
-		"NOT revoke its etcd lease; their grain locks stay held until it expires, which keeps " +
-		"peers from double-activating them")
-	return false
+	if !businessDrained {
+		x.Logger().Error("stop all actors INCOMPLETE: business actors are still running, so this node will " +
+			"NOT revoke its etcd lease; their grain locks stay held until it expires, which keeps " +
+			"peers from double-activating them")
+	} else {
+		x.Logger().Warn("stop all actors completed business drain, but infrastructure timed out; revoking etcd lease is still safe",
+			"eventsDrained", eventsDrained, "writersDrained", writersDrained)
+	}
+	return businessDrained, allDrained
 }
 
 func (x *System) drainPhase(phase drainPhase, group []process, deadline time.Time) bool {

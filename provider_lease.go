@@ -41,10 +41,14 @@ func (x *providerEtcd) removeTxn(key, val string) (bool, error) {
 // lease in the delete transaction. Missing or replaced metadata needs no retry.
 // Actor locks additionally compare the address and require a successful match.
 func (x *providerEtcd) deleteOwned(key string, conditions ...clientv3.Cmp) (bool, error) {
+	return x.deleteOwnedContext(nil, key, conditions...)
+}
+
+func (x *providerEtcd) deleteOwnedContext(parent context.Context, key string, conditions ...clientv3.Cmp) (bool, error) {
 	if x.leaseId == 0 {
 		return false, errors.New("grain: missing etcd lease")
 	}
-	ctx, cancel := x.requestContext()
+	ctx, cancel := x.requestContextFrom(parent)
 	defer cancel()
 	conditions = append(conditions, clientv3.Compare(clientv3.LeaseValue(key), "=", int64(x.leaseId)))
 	res, err := x.client.Txn(ctx).If(conditions...).Then(clientv3.OpDelete(key)).Commit()

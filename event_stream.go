@@ -6,11 +6,10 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
-	"sync/atomic"
+	"sync"
 	"time"
 
 	"github.com/chenxyzl/grain/internal/message"
-	"github.com/chenxyzl/grain/internal/ringbuffer"
 	"github.com/chenxyzl/grain/internal/safemap"
 	"google.golang.org/protobuf/proto"
 )
@@ -29,10 +28,19 @@ type eventStream struct {
 	// sub maps eventName -> actorId -> that subscriber's ref. The ref is STORED rather than rebuilt
 	// per delivery: onPublish used to call newActorRefFromAID for every subscriber on every publish
 	// (110ns and 72B each) to reproduce a value that never changes while the subscription lives.
-	sub              map[string]map[string]ActorRef
-	pendingEventSync map[string]struct{}
-	cancelRetry      context.CancelFunc
-	retryPending     atomic.Bool // queued or executing; shared with the timer callback
+	sub map[string]map[string]ActorRef
+
+	// Async etcd subscription sync state. Kept off the actor's Receive goroutine so slow or
+	// failing etcd RPCs never block PublishLocal/PublishGlobal or overflow the actor's mailbox.
+	syncMu            sync.Mutex
+	desiredRegistered map[string]bool     // event -> wantRegistered
+	pendingEventSync  map[string]struct{} // events not yet converged in etcd
+	syncNotify        chan struct{}       // cap 1, coalesced wakeup for sync worker
+	syncCtx           context.Context
+	syncCancel        context.CancelFunc
+	syncDone          chan struct{}
+	syncStarted       bool
+	retryInterval     time.Duration
 }
 
 func newEventStream(nodeId uint64, provider eventRegistry, eventStreamPrefix string) *eventStream {
@@ -41,7 +49,10 @@ func newEventStream(nodeId uint64, provider eventRegistry, eventStreamPrefix str
 		provider:          provider,
 		eventStreamPrefix: eventStreamPrefix,
 		eventStreamMaps:   safemap.NewRWMap[string, *safemap.RWMap[uint64, ActorRef]](),
-		sub:               make(map[string]map[string]ActorRef)}
+		sub:               make(map[string]map[string]ActorRef),
+		syncNotify:        make(chan struct{}, 1),
+		retryInterval:     time.Second,
+	}
 }
 
 func (x *eventStream) Started() {
@@ -58,22 +69,22 @@ func (x *eventStream) Started() {
 	}()
 	err = x.watchEventStream(ctx)
 	if err != nil {
-		x.System().Poison(x.Self())
+		x.executionGate.owner.poison()
+		return
 	}
+	x.startSyncWorker()
 }
 
 func (x *eventStream) PreStop() {
 	if x.stopWatch != nil {
 		x.stopWatch()
 	}
-	x.stopRetry()
+	x.stopSyncWorker()
 	x.Logger().Info("eventStream stopped ...")
 }
 
 func (x *eventStream) Receive(ctx Context) {
 	switch msg := ctx.Message().(type) {
-	case *message.RetryEventRegistrations:
-		x.retryRegistrations()
 	case *message.Subscribe:
 		x.subscribe(ctx, msg)
 	case *message.Unsubscribe:
@@ -86,16 +97,19 @@ func (x *eventStream) Receive(ctx Context) {
 }
 
 func (x *eventStream) subscribe(_ Context, msg *message.Subscribe) {
+	if msg.EventName == "" || msg.GetActorId() == "" {
+		return
+	}
 	subscribers := x.sub[msg.EventName]
 	first := len(subscribers) == 0
 	if subscribers == nil {
 		subscribers = make(map[string]ActorRef)
 		x.sub[msg.EventName] = subscribers
 	}
-	// Update the desired state before synchronizing it with etcd.
+	// Update desired state immediately; etcd registration runs asynchronously on the sync worker.
 	subscribers[msg.GetActorId()] = newActorRefFromAID(msg.GetActorId(), x.System())
 	if first {
-		x.syncEventRegistration(msg.EventName)
+		x.enqueueEventSync(msg.EventName, true)
 	}
 	x.Logger().Debug("EventStream subscribed", "id", msg.GetActorId(), "eventName", msg.EventName)
 }
@@ -112,14 +126,20 @@ func (x *eventStream) unsubscribe(_ Context, msg *message.Unsubscribe) {
 	// last subscriber for this event on this node: drop the etcd registration too
 	if len(x.sub[msg.EventName]) == 0 {
 		delete(x.sub, msg.EventName)
-		x.syncEventRegistration(msg.EventName)
+		x.enqueueEventSync(msg.EventName, false)
 		x.Logger().Debug("EventStream unsubscribe from etcd: ", "eventName", msg.EventName)
 	}
 }
 
-func (x *eventStream) broadcastPublish(_ Context, msg proto.Message) {
-	actors := x.getActorsByEventFromEventStream(msg)
-	for _, actorRef := range actors {
+func (x *eventStream) broadcastPublish(ctx Context, msg proto.Message) {
+	if msg == nil {
+		return
+	}
+	// Deliver to local subscribers directly from x.sub so Subscribe -> PublishGlobal preserves
+	// strict local mailbox ordering without waiting on async etcd registration, and exclude
+	// x.nodeId from remote broadcast targets so Watch echoes never cause duplicate delivery.
+	x.onPublish(ctx, msg)
+	for _, actorRef := range x.getRemoteActorsByEvent(msg) {
 		x.System().tell(actorRef, msg)
 	}
 }
@@ -167,7 +187,7 @@ func (x *eventStream) parseWatchEventStream(op watchOp, key string, value []byte
 		return fmt.Errorf("invalid eventStream, unparsable actor id %q, key:%v", string(value), key)
 	}
 	// GetOrCreate, not Get/nil-check/Set: this is the provider's watch goroutine and
-	// registerEventStream is the actor's, so a racing Set would drop one per-event map.
+	// registerEventStream is the sync worker's, so a racing Set would drop one per-event map.
 	x.eventStreamMaps.GetOrCreate(eventName, safemap.NewRWMap[uint64, ActorRef]).Set(nodeId, actorRef)
 	x.Logger().Debug("event stream key add, success", "key", key)
 	return nil
@@ -177,36 +197,7 @@ func (x *eventStream) getEventNamePath(eventName string) string {
 	return x.eventStreamPrefix + eventName + "/" + strconv.FormatUint(x.nodeId, 10)
 }
 
-// pendingEventSync contains event keys that have not converged, not a queue of
-// old Put/Delete commands. The current subscriber table determines the operation.
-func (x *eventStream) syncEventRegistration(event string) {
-	wantRegistered := len(x.sub[event]) > 0
-	path := x.getEventNamePath(event)
-	var err error
-	if wantRegistered {
-		err = x.provider.registerEventStream(path, x.Self().ID())
-	} else {
-		// A failed Put may have committed before its response was lost. Always
-		// confirm deletion before forgetting the last subscriber's registration.
-		err = x.provider.unregisterEventStream(path)
-	}
-	if err != nil {
-		if x.pendingEventSync == nil {
-			x.pendingEventSync = make(map[string]struct{})
-		}
-		x.pendingEventSync[event] = struct{}{}
-		x.Logger().Error("sync event registration failed", "event", event, "wantRegistered", wantRegistered, "err", err)
-	} else {
-		delete(x.pendingEventSync, event)
-		if wantRegistered {
-			x.eventStreamMaps.GetOrCreate(event, safemap.NewRWMap[uint64, ActorRef]).Set(x.nodeId, x.Self())
-		} else if actors, ok := x.eventStreamMaps.Get(event); ok {
-			actors.Delete(x.nodeId)
-		}
-	}
-	x.updateRetryTimer()
-}
-func (x *eventStream) getActorsByEventFromEventStream(event proto.Message) []ActorRef {
+func (x *eventStream) getRemoteActorsByEvent(event proto.Message) []ActorRef {
 	eventName := string(proto.MessageName(event))
 	actors, b := x.eventStreamMaps.Get(eventName)
 	if !b {
@@ -214,50 +205,203 @@ func (x *eventStream) getActorsByEventFromEventStream(event proto.Message) []Act
 	}
 	var ret []ActorRef
 	actors.Range(func(nodeId uint64, ref ActorRef) bool {
-		ret = append(ret, ref)
+		if nodeId != x.nodeId {
+			ret = append(ret, ref)
+		}
 		return true
 	})
 	return ret
 }
 
-// Retry only failed keys, deriving Put/Delete from the current subscriber table.
-// A queued old tick therefore cannot replay a stale delete after re-subscription.
-func (x *eventStream) retryRegistrations() {
-	defer x.retryPending.Store(false)
-	for event := range x.pendingEventSync {
-		if x.System().isStopping() {
-			x.stopRetry()
-			return
-		}
-		x.syncEventRegistration(event)
+// enqueueEventSync records the latest desired state for event and wakes the background worker.
+// Coalesced per event: rapid subscribe/unsubscribe pairs never queue stale commands.
+func (x *eventStream) enqueueEventSync(event string, wantRegistered bool) {
+	x.syncMu.Lock()
+	if x.desiredRegistered == nil {
+		x.desiredRegistered = make(map[string]bool)
+	}
+	if x.pendingEventSync == nil {
+		x.pendingEventSync = make(map[string]struct{})
+	}
+	x.desiredRegistered[event] = wantRegistered
+	x.pendingEventSync[event] = struct{}{}
+	if x.syncNotify == nil {
+		x.syncNotify = make(chan struct{}, 1)
+	}
+	notify := x.syncNotify
+	x.syncMu.Unlock()
+	select {
+	case notify <- struct{}{}:
+	default:
 	}
 }
-func (x *eventStream) updateRetryTimer() {
+
+func (x *eventStream) pendingSyncCount() int {
+	x.syncMu.Lock()
+	n := len(x.pendingEventSync)
+	x.syncMu.Unlock()
+	return n
+}
+
+// syncPendingOnce attempts to reconcile every unconverged event against its CURRENT desired
+// state, returning whether any pending items remain (due to failure or concurrent state flip).
+func (x *eventStream) syncPendingOnce(ctx context.Context) bool {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	x.syncMu.Lock()
 	if len(x.pendingEventSync) == 0 {
-		x.stopRetry()
-		return
+		x.syncMu.Unlock()
+		return false
 	}
-	if x.cancelRetry != nil || x.System().isStopping() {
-		return
+	events := make([]string, 0, len(x.pendingEventSync))
+	for event := range x.pendingEventSync {
+		events = append(events, event)
 	}
-	// Bind this background callback to the current processor, just like the
-	// write-stream receiver. A late tick must never reach a replacement actor.
-	owner := x.executionGate.owner
-	tick := &message.RetryEventRegistrations{}
-	x.cancelRetry = startTimer(time.Second, time.Second, func() {
-		if x.System().isStopping() || owner.lifecycle.stopRequested.Load() || !x.retryPending.CompareAndSwap(false, true) {
-			return
+	x.syncMu.Unlock()
+
+	hasRemaining := false
+	for _, event := range events {
+		if ctx.Err() != nil {
+			return false
 		}
-		// A full mailbox must not leave the pending latch set forever. The next
-		// timer tick retries admission without dropping a business message.
-		if owner.enqueue(newContext(owner.self(), nil, tick, x.System().nextSnId(), x.System())) != ringbuffer.PushOK {
-			x.retryPending.Store(false)
+		x.syncMu.Lock()
+		if _, stillPending := x.pendingEventSync[event]; !stillPending {
+			x.syncMu.Unlock()
+			continue
 		}
-	})
+		wantRegistered := x.desiredRegistered[event]
+		x.syncMu.Unlock()
+
+		// During system shutdown we still allow Unsubscribe deletions triggered from PreStop,
+		// but skip retrying/putting new registrations.
+		if x.System().isStopping() && wantRegistered {
+			x.syncMu.Lock()
+			if x.desiredRegistered[event] == wantRegistered {
+				delete(x.pendingEventSync, event)
+			} else {
+				hasRemaining = true
+			}
+			x.syncMu.Unlock()
+			continue
+		}
+
+		path := x.getEventNamePath(event)
+		var err error
+		if wantRegistered {
+			err = x.provider.registerEventStream(ctx, path, x.Self().ID())
+		} else {
+			// A failed Put may have committed before its response was lost. Always
+			// confirm deletion before forgetting the last subscriber's registration.
+			err = x.provider.unregisterEventStream(ctx, path)
+		}
+		if err != nil {
+			if ctx.Err() != nil {
+				return false
+			}
+			hasRemaining = true
+			x.Logger().Error("sync event registration failed", "event", event, "wantRegistered", wantRegistered, "err", err)
+			continue
+		}
+
+		x.syncMu.Lock()
+		matched := x.desiredRegistered[event] == wantRegistered
+		if matched {
+			delete(x.pendingEventSync, event)
+			if !wantRegistered {
+				delete(x.desiredRegistered, event)
+			}
+		} else {
+			// Desired state flipped while the RPC was in flight; re-sync on next pass.
+			hasRemaining = true
+		}
+		x.syncMu.Unlock()
+
+		if matched {
+			if wantRegistered {
+				x.eventStreamMaps.GetOrCreate(event, safemap.NewRWMap[uint64, ActorRef]).Set(x.nodeId, x.Self())
+			} else if actors, ok := x.eventStreamMaps.Get(event); ok {
+				actors.Delete(x.nodeId)
+			}
+		}
+	}
+	return hasRemaining
 }
-func (x *eventStream) stopRetry() {
-	if x.cancelRetry != nil {
-		x.cancelRetry()
-		x.cancelRetry = nil
+
+func (x *eventStream) startSyncWorker() {
+	x.syncMu.Lock()
+	if x.syncStarted {
+		x.syncMu.Unlock()
+		return
+	}
+	if x.syncNotify == nil {
+		x.syncNotify = make(chan struct{}, 1)
+	}
+	x.syncStarted = true
+	ctx, cancel := context.WithCancel(context.Background())
+	x.syncCtx = ctx
+	x.syncCancel = cancel
+	done := make(chan struct{})
+	x.syncDone = done
+	notify := x.syncNotify
+	interval := x.retryInterval
+	if interval <= 0 {
+		interval = time.Second
+	}
+	x.syncMu.Unlock()
+
+	go func() {
+		defer close(done)
+		var retryTimer *time.Timer
+		var retryC <-chan time.Time
+		stopTimer := func() {
+			if retryTimer != nil {
+				retryTimer.Stop()
+				retryTimer = nil
+				retryC = nil
+			}
+		}
+		defer stopTimer()
+
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-notify:
+			case <-retryC:
+				stopTimer()
+			}
+			if ctx.Err() != nil {
+				return
+			}
+			if x.syncPendingOnce(ctx) {
+				if x.System().isStopping() {
+					stopTimer()
+					continue
+				}
+				if retryTimer == nil {
+					retryTimer = time.NewTimer(interval)
+					retryC = retryTimer.C
+				}
+			} else {
+				stopTimer()
+			}
+		}
+	}()
+}
+
+func (x *eventStream) stopSyncWorker() {
+	x.syncMu.Lock()
+	cancel := x.syncCancel
+	done := x.syncDone
+	x.syncCancel = nil
+	x.syncDone = nil
+	x.syncStarted = false
+	x.syncMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	if done != nil {
+		<-done
 	}
 }

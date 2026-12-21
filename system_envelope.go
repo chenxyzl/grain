@@ -55,13 +55,29 @@ func (x *System) recvEnvelope(envelope *remote.Envelope) {
 	target := newActorRefFromAID(envelope.GetTarget(), x)
 	if x.isStopping() {
 		// No forwarding or activation during teardown. Replies can still race
-		// the shutdown wakeup. A remote rejection needs an existing return stream.
+		// the shutdown wakeup. A remote rejection needs an existing return stream;
+		// avoid calling sender.Tell when no stream exists so we don't emit a second
+		// dead letter for the framework's own error reply.
 		if target.isAsk() && target.isDirect() && target.directAddress() == x.addr {
 			x.pending.deliverReply(target.askSnId(), bodyMsg)
 			return
 		}
 		if sender != nil && sender.isDirect() && sender.isAsk() && !target.isAsk() {
-			sender.Tell(message.WithErrCode(message.CodeSystemStopping, "actor system is stopping"))
+			if sender.directAddress() == x.addr {
+				x.pending.deliverReply(sender.askSnId(), message.WithErrCode(message.CodeSystemStopping, "actor system is stopping"))
+			} else if route := x.routing.resolve(x, sender); route.stream != nil {
+				if proc := x.registry.lookup(route.stream.ID()); proc != nil {
+					rejection := newContext(sender, nil, message.WithErrCode(message.CodeSystemStopping, "actor system is stopping"), x.nextSnId(), x)
+					// Use enqueue on real write-stream mailboxes so a closed or full stream
+					// silently drops this best-effort rejection instead of emitting a second
+					// dead letter for the framework's own error reply.
+					if mb, ok := proc.(*processorMailBox); ok {
+						mb.enqueue(rejection)
+					} else {
+						proc.send(rejection)
+					}
+				}
+			}
 		}
 		x.emitDeadLetter(DeadLetter{Target: target, Sender: sender, Message: bodyMsg, MsgSnId: envelope.GetMsgSnId(), Reason: DeadLetterReasonStopped})
 		return

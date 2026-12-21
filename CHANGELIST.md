@@ -72,3 +72,25 @@
 - **跨 System 激活绑定错误**。集群 Actor 的 Self 绑定实际激活它的 System，保留原逻辑 ID 和调用方引用。
 - **启动失败后关闭可能提前完成**。统一关闭邮箱与计时准入，先处理剩余消息和失败回复，再释放集群注册，最后注销本地实例并通知等待方。
 - **状态归属分散**。集中管理 System 生命周期和 Ask 等待表，移除状态判断对枚举顺序的依赖。按职责拆分 Provider 文件，将定时器实现与测试重命名为 timer.go 和 timer_test.go。
+
+## 2026-12-21 — 全面框架 Review 修复、生产能力补齐与热路径优化
+
+- **跨 System 的 `BaseActor.Ask` 挂错等待表**。此前 `askImpl` 固定使用 `target.ownerSystem()` 登记 pending 请求；若 Actor 在 System A 中 Ask 来自 System B 的引用，System A 关闭时无法唤醒该挂起调用。现在 `BaseActor.Ask`/`AskContext` 优先在发起方系统登记并路由，系统关闭可立即唤醒。
+- **本地 Actor 与集群 Kind 同名时误注册 etcd 锁**。`defaultRegisterToCluster`/`defaultUnregisterFromCluster` 未校验 `ref.isCluster()`，导致 `SpawnNamed(..., WithKindName("player"))` 在同节点托管 `"player"` 集群 Kind 时也执行 etcd 事务。现在仅集群 Grain 执行集群注册与注销，同时支持通过 `WithClusterRegisterRetry` 配置重试次数与退避，并在系统停机时提前中止重试。
+- **`Receive` panic 导致上游 `Ask` 干等超时**。普通消息处理函数在未回复前 panic 时，上游请求会一直等到 `askTimeout` 才返回超时。现在 `callReceive` 捕获 panic 后立即向等待中的 Ask 回复错误（若此前已回复则忽略重复回复）。
+- **远程 `Poison` 在目标满邮箱时被丢弃**。远程投递的 `Poison` 原先走普通邮箱入队，满邮箱时会触发溢出死信。现在在接收端本地投递路径命中已有实例时直接触发非阻塞 `poison()`，与本地 `Poison` 语义一致且仍排空已入队消息（发送端写流仍保持同一对端流的 `Tell → Poison` 顺序语义）。
+- **出站写流发送失败重复报错、对端黑洞拖死租约撤销**。`streamWriteActor.sendToRemote` 失败后现在立即清空 `remote`/`conn`、取消流上下文并停止自身，剩余队列消息直接走快速死信路径；`PreStop` 等待对端 EOF 增加上限（`min(shutdownTimeout, 2s)`）；`drainAllActors` 区分业务排空与写流排空，业务 Actor 全部退出后不再因单个写流超时而放弃撤销 etcd lease。
+- **成员 Watch 断线即杀停、批量事件逐条重建快照与重载遗留旧成员**。`providerEtcd.loadMembers` 现在重建干净的 `nodeMap` 清除已离线节点；`watchMembers` 改为整批加锁一次发布快照、忽略空事件批次，并在 Watch 中断或压缩时自动重载快照重建 Watch，仅在恢复失败时触发系统关闭。
+- **`eventStream` 同步调用 etcd 阻塞本地事件发布**。将 etcd 订阅注册/退订与重试移至 `eventStream` 独占的后台异步同步协程，按事件键合并最新期望状态，`PublishLocal`/`PublishGlobal` 不再受 etcd 慢请求阻塞。
+- **公开 API 空参防护与日志断言安全**。为 `Poison`、`Subscribe`/`Unsubscribe`/`PublishLocal`/`PublishGlobal`、`Ask`/`Start`/`Shutdown`/`WatchNodeExtData` 补充 nil 防护；`NewLogger` 的 `ReplaceAttr` 对 `*slog.Source` 做安全类型断言；`commitStart` 保留先发生的启动错误不被并发超时覆盖；停机拒收远端 Ask 在无现存回程写流时不再触发二次死信。
+- **补齐生产配置与可观测性**。新增 `BaseActor.AskContext[T]`（支持单次 context 取消与截止时间；外部 `grain.Ask` 传入带 deadline 的 ctx 时也优先遵循该 deadline）、`WithGRPCAdvertiseAddr`、`WithGRPCServerOptions`、`WithEtcdTLS`、`WithEtcdAuth`、`WithWriteStreamMailboxMaxSize`（默认上限提升至 16384）、`WithClusterRegisterRetry`、`WithIdleTimeout`（Actor 空闲钝化）、`System.Addr()`、`System.Members()`、`System.ActorCount()`、`System.PendingAskCount()` 与 `System.LookupNodeExtData(subKey)`，`NodeEvent` 新增 `SubKey` 与 `NodeID` 字段并对 `subKey` 做边界校验。
+- **热路径性能与代码清理**。`pendingRequests` 改为 32 分片（32/64 位统一 64B 步长填充，避免相邻分片锁共享缓存行）且分片内持有 `closed` 标记，移除全局 `sync.RWMutex`；`internal/safemap.ConcurrentMap` 分片 64B 步长填充、整数分片哈希去循环并移除约 160 行未使用方法；`routingGeneration` 按 Kind 预建地址索引；`newDirectActorRef`/`newClusterActorRef` 直接填充解析缓存；`uuid.Generate` 毫秒耗尽等待加入 `runtime.Gosched()`；合并零散小文件并清理仓库内误提交的调试二进制与空目录。
+- **行为变化与迁移说明**：外部 `grain.Ask(ctx, target, req)` 若传入带 deadline 的 `ctx`，现在优先遵循该 `ctx` deadline 而不再受 `WithAskTimeout`（默认 3s）截断，超时时返回 `context.DeadlineExceeded`（无 deadline 时仍按 `WithAskTimeout` 超时并返回 `ErrAskTimeout`）。若旧调用方传入了长 deadline 却依赖 `WithAskTimeout` 截断或仅按 `errors.Is(err, grain.ErrAskTimeout)` 判超时，请显式收紧 `ctx` deadline 或同时判断 `context.DeadlineExceeded`。
+
+## 2026-12-21 — 交叉复审跟进修复（响应 Claude & Codex Review）
+
+- **集群抢锁退避停机中止失效与移位溢出**。原实现在 `defaultRegisterToCluster` 退避等待时监听 `sys.Done()`，但 `Done()` 仅在 `cleanup()` 排空所有 Actor 后才关闭，导致停机期间无法提前打断退避；且大重试次数下 `1 << (i-1)` 会溢出。现在在 `systemLifecycle` 增加 `stopping` 通道（进入 `Stopping`/`Draining` 时立即关闭），退避监听 `stoppingChan()` 并对倍增做溢出安全上限截断（`max(backoff, 30s)`）。
+- **异步订阅后本机 `Subscribe → PublishGlobal` 可能漏收与状态翻转竞态**。`eventStream.broadcastPublish` 现在直接通过 `onPublish` 投递本机 `x.sub` 订阅者（与 `Subscribe`/`Unsubscribe` 严格保序，且无自投递开销），远端广播排除 `x.nodeId` 避免 Watch 回显重复投递；`syncPendingOnce` 仅在期望状态未翻转时回写本机条目，并移除已废弃的 `RetryEventRegistrations` 分支。
+- **`eventStream` 停机无法取消在途 etcd RPC**。为内部 `eventRegistry.registerEventStream`/`unregisterEventStream` 透传 `context.Context`，由 `providerEtcd.requestContextFrom` 绑定 `syncCtx`、etcd client 生命周期与单次 `etcdRequestTimeout`；`PreStop` 取消 `syncCtx` 时立即中止在途 Put/Delete，不再阻塞排空预算（停机期尚未发出的退订依赖节点租约撤销或自然过期清理）。
+- **`WithIdleTimeout` 活跃刷新顺序与时钟稳定性**。原实现先 `CAS(drainRunning -> drainIdle)` 再刷新 `lastActive` 且使用墙上时钟，可能在刚结束消息处理时被旧 timer 误判空闲。现在改用基于实例单调基线 `idleEpoch` 的单调时钟，并在 `CAS(drainRunning -> drainIdle)` 与归还 `unfinishedCalls` 之前刷新 `lastActive`；明确文档说明钝化遵循并发 `Poison` 语义且会取消未触发的实例级定时器。
+- **公告地址端口校验、成员注册 revision 传递与已关闭写流静默丢弃**。`WithGRPCAdvertiseAddr` 与 `RpcService.resolveAdvertiseAddr` 校验端口为十进制 `uint16`（`0..65535`，非 0 端口规范化去除前导零）；`providerEtcd.register` 重试加载成员快照后返回最新 `rev` 供 `watchMembers` 续接；`recvEnvelope` 停机拒收分支对真实写流使用 `enqueue` 避免已关闭写流触发二次死信；`pendingShard` 与 `ConcurrentMapShared` 改为编译期计算填充长度，兼容 32/64 位平台。

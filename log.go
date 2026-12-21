@@ -28,9 +28,10 @@ func NewLogger(name string, level slog.Level) *slog.Logger {
 		Level:     level,
 		ReplaceAttr: func(groups []string, a slog.Attr) slog.Attr {
 			if a.Key == slog.SourceKey {
-				s := a.Value.Any().(*slog.Source)
-				s.File = path.Base(s.File)
-				s.Function = ""
+				if s, ok := a.Value.Any().(*slog.Source); ok && s != nil {
+					s.File = path.Base(s.File)
+					s.Function = ""
+				}
 			}
 			return a
 		}}))

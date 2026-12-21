@@ -2,6 +2,7 @@ package uuid
 
 import (
 	"fmt"
+	"runtime"
 	"sync"
 	"time"
 )
@@ -87,6 +88,7 @@ func (n *UUID) Generate() uint64 {
 		// 并大量碰撞。等待保证 timestamp <= 真实时钟; 因 nowMs 无回拨, 该等待有界(最多 1ms)。
 		if n.step == 0 {
 			for now <= n.timestamp {
+				runtime.Gosched()
 				now = n.nowMs()
 			}
 		}

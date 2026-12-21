@@ -45,14 +45,14 @@ func (x *streamWriteActor) Started() {
 	if err != nil {
 		// stop self instead of panicking; a later send re-spawns this actor
 		x.Logger().Error("connect to grpc server err, stop self", "addr", x.address, "err", err)
-		x.System().Poison(x.Self())
+		x.executionGate.owner.poison()
 		return
 	}
 	stream, err := remote2.NewRemotingClient(conn).Listen(x.ctx, x.callOptions...)
 	if err != nil {
 		_ = conn.Close()
 		x.Logger().Error("listen to grpc server err, stop self", "addr", x.address, "err", err)
-		x.System().Poison(x.Self())
+		x.executionGate.owner.poison()
 		return
 	}
 	x.conn = conn
@@ -114,8 +114,17 @@ func (x *streamWriteActor) PreStop() {
 		if err != nil {
 			x.Logger().Error("streamWriteActor close grpc send stream err", "error", err)
 		} else if x.ctx != nil {
-			// Wait for peer EOF or the drain timeout before closing the connection.
-			<-x.ctx.Done()
+			// Wait for peer EOF or a bounded cap so a single blackholed peer cannot stall
+			// shutdown for the entire drain budget.
+			eofCap := min(x.System().config.shutdownTimeout, 2*time.Second)
+			timer := time.NewTimer(eofCap)
+			select {
+			case <-x.ctx.Done():
+			case <-timer.C:
+				x.Logger().Warn("streamWriteActor timed out waiting for peer EOF", "address", x.address)
+				x.interrupt()
+			}
+			timer.Stop()
 		}
 		x.remote = nil
 	}
@@ -183,10 +192,14 @@ func (x *streamWriteActor) sendToRemote(ctx Context, msg *remote2.Envelope) {
 	if err != nil {
 		x.Logger().Error("send envelope err,", "err", err)
 		x.deadLetter(ctx, DeadLetterReasonUnreachable)
-		// nil-checked: Started() can leave conn unset, and PreStop may already have closed it
+		// Tear down stream state immediately so any remaining queued messages hit the
+		// x.remote == nil fast path without redundant marshal, Send, or Close calls.
+		x.remote = nil
+		x.interrupt()
 		if x.conn != nil {
 			_ = x.conn.Close()
+			x.conn = nil
 		}
-		x.System().Poison(x.Self())
+		x.executionGate.owner.poison()
 	}
 }

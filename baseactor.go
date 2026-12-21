@@ -89,6 +89,12 @@ func (x *BaseActor) Logger() *slog.Logger {
 // actor not found, remote error, reply type mismatch, shutdown while waiting). Match a cause with
 // errors.Is(err, ErrActorNotFound).
 func (x *BaseActor) Ask[T proto.Message](target ActorRef, msg proto.Message) (T, error) {
+	return x.AskContext[T](context.Background(), target, msg)
+}
+
+// AskContext is the context-aware reentrant Ask for use inside Receive.
+// If ctx has a deadline it governs the wait; otherwise the system's WithAskTimeout applies.
+func (x *BaseActor) AskContext[T proto.Message](ctx context.Context, target ActorRef, msg proto.Message) (T, error) {
 	self := x.Self()
 	// The gate is bound to this actor before publication; no registry or scheduler lookup is needed.
 	call := x.executionGate.currentExecution()
@@ -100,7 +106,7 @@ func (x *BaseActor) Ask[T proto.Message](target ActorRef, msg proto.Message) (T,
 		var zero T
 		return zero, ErrAskNotRunning
 	}
-	return askImpl[T](context.Background(), self, target, msg, call)
+	return askImpl[T](ctx, self, target, msg, call)
 }
 
 // ScheduleOnce delivers the same message to this activation after delay.

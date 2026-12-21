@@ -9,7 +9,6 @@ import (
 
 	"github.com/chenxyzl/grain/internal/message"
 	"github.com/chenxyzl/grain/internal/ringbuffer"
-	"google.golang.org/protobuf/proto"
 )
 
 func newFakeSys() *System {
@@ -373,12 +372,7 @@ func TestWakePendingAsks(t *testing.T) {
 	time.Sleep(20 * time.Millisecond) // ensure the goroutine is blocked in select
 
 	// simulate shutdown wakeup
-	sys.pending.replies.IterCb(func(_ uint64, c chan proto.Message) {
-		select {
-		case c <- msgPoison:
-		default:
-		}
-	})
+	sys.pending.wakePendingAsks()
 
 	select {
 	case err := <-got:

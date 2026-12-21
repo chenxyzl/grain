@@ -20,6 +20,10 @@ func (x *System) tellWithSender(target ActorRef, msg proto.Message, sender Actor
 	} else {
 		//fast path: already registered locally
 		if proc := x.registry.lookup(target.ID()); proc != nil {
+			if _, ok := msg.(*message.Poison); ok {
+				proc.poison()
+				return
+			}
 			proc.send(newContext(proc.self(), sender, msg, msgSnId, x))
 		} else {
 			route := x.routing.resolve(x, target)
@@ -73,6 +77,12 @@ func (x *System) sendToLocal(target ActorRef, msg proto.Message, sender ActorRef
 			x.failDelivery(target, sender, msg, msgSnId, err)
 			return
 		}
+	} else if _, ok := msg.(*message.Poison); ok {
+		// Remote Poison uses the same non-blocking control latch as local Poison so a full
+		// mailbox cannot drop a stop request. Ordering with prior Tell messages on the same
+		// gRPC stream is preserved because poison drains already-queued messages before PreStop.
+		proc.poison()
+		return
 	}
 	proc.send(newContext(proc.self(), sender, msg, msgSnId, x))
 }
@@ -84,7 +94,7 @@ func (x *System) sendToRemote(route resolvedRoute, target ActorRef, msg proto.Me
 	if proc == nil {
 		opts := newOpts(func() Actor {
 			return newStreamWriterActor(targetAddress, x.config.dialOptions, x.config.callOptions)
-		}, withBuiltinKind(writeStreamActorRef.Kind()), WithStopFirst(false))
+		}, withBuiltinKind(writeStreamActorRef.Kind()), WithStopFirst(false), WithMailboxMaxSize(x.config.writeStreamMailboxMaxSize))
 		opts.selfRef = writeStreamActorRef
 		var err error
 		proc, err = getOrSpawnProcessor(x, opts)
@@ -97,6 +107,9 @@ func (x *System) sendToRemote(route resolvedRoute, target ActorRef, msg proto.Me
 }
 
 func (x *System) Poison(ref ActorRef) {
+	if ref == nil {
+		return
+	}
 	// local: the non-blocking control signal (never blocks on a full mailbox, safe under
 	// registry locks). remote: poison travels as an ordinary message.
 	if proc := x.registry.lookup(ref.ID()); proc != nil {

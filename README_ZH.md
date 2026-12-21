@@ -23,13 +23,13 @@
   `x.Self().Tell(m)`、`x.Self().ID()`。`BaseActor` 不再嵌入 `ActorRef`,所以用户
   actor 本身不再「是」一个 `ActorRef`。
 - `ctx.Reply(msg)` — 在 `Receive` 内回复当前请求。
-- `x.Ask[T](target, msg)` — **可重入**的阻塞式请求/应答,在 `Receive` 内使用
+- `x.Ask[T](target, msg)` / `x.AskContext[T](ctx, target, msg)` — **可重入**的阻塞式请求/应答,在 `Receive` 内使用
   (`BaseActor` 上的方法)。等待期间 actor 让出执行权,以便处理其它消息(包括回环
   给自己的应答),拿到回复后再恢复——不死锁,且仍单线程。返回
-  `(T, error)`。`T` 是期望的应答类型,因无法从入参推导,必须显式写出。
+  `(T, error)`。`T` 是期望的应答类型,因无法从入参推导,必须显式写出。传入带 deadline 的 `ctx` 时以该截止时间为准，否则使用 `WithAskTimeout`。
 - `grain.Ask[T](ctx, target, msg)` — 供**非 actor** 调用者(如 `main`、客户端)
   使用的阻塞式请求/应答。**不可重入**——不要在 actor 的 `Receive`/`Started` 里调。
-  返回 `(T, error)`。
+  返回 `(T, error)`。若 `ctx` 自带 deadline 则优先遵循并在超时时返回 `context.DeadlineExceeded`；无 deadline 时使用 `WithAskTimeout` 并在超时时返回 `grain.ErrAskTimeout`。
 
 用 `errors.Is(err, grain.ErrActorNotFound)`、`grain.ErrAskTimeout` 或 `grain.ErrSystemStopping` 判断失败原因。业务处理失败时可以调用 `ctx.ReplyError(err)`。外部 Ask 的 context 取消后会释放等待中的请求，已投递的消息仍可能执行。
 
@@ -57,23 +57,26 @@
 | `WithKind(name, producer, opts...)` | — | 注册一个集群 actor kind |
 | `WithAskTimeout(d)` | `3s` | 阻塞式 `Ask` 等待应答的时长 |
 | `WithShutdownTimeout(d)` | `10s` | 普通 Actor 独享一份预算，延迟 Actor、事件流和写流共享第二份预算 |
-| `WithGRPCListenAddr(addr)` | `":0"` | 本节点 grpc 监听的 host:port。同时决定对端来连的地址: 显式指定的 host 原样对外公布,通配则公布首个内网 IP(没有内网网卡时回落到回环)。默认值表示端口由内核分配,因此同机可以起多个节点 |
+| `WithGRPCListenAddr(addr)` | `":0"` | 本节点 grpc 监听的 host:port。未配置 `WithGRPCAdvertiseAddr` 时同时决定对端来连的地址: 显式指定的 host 原样对外公布,通配则公布首个内网 IP(没有内网网卡时回落到回环)。默认值表示端口由内核分配,因此同机可以起多个节点 |
+| `WithGRPCAdvertiseAddr(addr)` | — | 显式指定向对端公布的 host:port（适用于 NAT / 容器端口映射；端口为 `0` 时自动复用实际监听端口） |
+| `WithGRPCServerOptions(...)` | — | 追加本节点入站 gRPC 服务端选项（如 TLS 证书、`MaxRecvMsgSize`、keepalive） |
 | `WithEtcdLeaseTTL(d)` | `10s` | 仅接受正整数秒。本节点 member key 所挂 lease 的 TTL —— 即节点崩溃(来不及注销)后对端仍会往这里路由的最坏时间窗 |
 | `WithEtcdDialTimeout(d)` | `10s` | etcd 首次连接、以及关停时 revoke lease 的超时 |
+| `WithEtcdTLS(cfg)` / `WithEtcdAuth(u, p)` | — | 配置 etcd 客户端 TLS 与账号密码认证 |
+| `WithWriteStreamMailboxMaxSize(n)` | `16384` | 单个远程写流 Actor 的邮箱最大容量 |
+| `WithClusterRegisterRetry(n, d)` | `3, 100ms` | 集群 Grain 抢占 etcd 激活锁的最大重试次数与初始指数退避 |
 | `WithGRPCDialOptions(...)` | insecure creds | **追加**对外 peer 流的 dial 选项 |
 | `WithGRPCCallOptions(...)` | — | 追加对外 peer 流的 call 选项 |
 | `WithLogger(l)` | `slog.Default()`,在 `Start(ctx)` 时读取 | system、cluster provider 和所有 actor 的日志都由它派生。 |
 | `WithDeadLetter(h)` | WARN 日志 | 无法投递消息(mailbox 溢出、发给已停止的 actor)的处理器。跑在发送方 goroutine 上,必须快 |
 
+Actor 选项除 `WithMailboxSize`、`WithMailboxMaxSize`、`WithStopFirst`、`WithKindName` 外，还支持 `WithIdleTimeout(d)` 对长时间空闲的 Actor（尤其是集群 Grain）自动钝化回收（使用单调时钟，遵循并发 `Poison` 语义；钝化会取消当前实例未触发的 `BaseActor` 定时器，跨激活周期请用 `System.ScheduleOnce/ScheduleRepeated`）。运行时可通过 `System.Addr()`、`Members()`、`ActorCount()`、`PendingAskCount()` 与 `LookupNodeExtData(subKey)` 查询状态。
+
 使用 `grain.WithLogger(grain.NewLogger("./game.log", slog.LevelInfo))` 启用日志轮转，配置仅影响该 System。
 
 本地 Actor 默认使用 `local`，可以通过 `WithKindName("player")` 指定业务 Kind。显式使用 `local`、`system`、`reply`、`write_stream` 会返回 `grain.ErrInvalidName`。集群 Kind 通过 `WithKind` 注册。
 
-`Start` 等待 RPC、集群成员监听和事件订阅监听完成初始化。启动失败会清理资源并返回错误，应用应记录错误并退出。事件监听中断后会重新加载快照，恢复失败会触发关闭。`WatchNodeExtData` 按完整子键匹配，空字符串监听全部子键。
-
-
-> NAT 后面或做了容器端口映射的节点,`WithGRPCListenAddr` 覆盖不了 —— 真正可达的
-> 地址进程自己看不到。单独的 advertise 地址目前还没有。
+`Start` 等待 RPC、集群成员监听和事件订阅监听完成初始化。启动失败会清理资源并返回错误，应用应记录错误并退出。成员监听与事件监听中断后均会自动重新加载快照并重建监听，恢复失败时触发受控关闭。`WatchNodeExtData` 按完整子键匹配，空字符串监听全部子键，回调事件提供 `Key`、`SubKey`、`NodeID` 与 `Value`。
 
 # 例子:
 

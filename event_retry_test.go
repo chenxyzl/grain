@@ -1,6 +1,7 @@
 package grain
 
 import (
+	"context"
 	"errors"
 	"sync"
 	"sync/atomic"
@@ -19,19 +20,19 @@ type retryEventProvider struct {
 	deletes      atomic.Int32
 }
 
-func (p *retryEventProvider) registerEventStream(key, value string) error {
+func (p *retryEventProvider) registerEventStream(ctx context.Context, key, value string) error {
 	p.puts.Add(1)
 	if !p.failedPut.Swap(true) {
 		return errors.New("temporary register failure")
 	}
-	return p.eventStreamProvider.registerEventStream(key, value)
+	return p.eventStreamProvider.registerEventStream(ctx, key, value)
 }
-func (p *retryEventProvider) unregisterEventStream(key string) error {
+func (p *retryEventProvider) unregisterEventStream(ctx context.Context, key string) error {
 	p.deletes.Add(1)
 	if !p.failedDelete.Swap(true) {
 		return errors.New("temporary unregister failure")
 	}
-	return p.eventStreamProvider.unregisterEventStream(key)
+	return p.eventStreamProvider.unregisterEventStream(ctx, key)
 }
 
 func TestEventRegistrationRetriesWithoutAnotherSubscribe(t *testing.T) {
@@ -39,6 +40,7 @@ func TestEventRegistrationRetriesWithoutAnotherSubscribe(t *testing.T) {
 	sys.logger.Store(discardLogger())
 	provider := &retryEventProvider{}
 	es := newEventStream(1, provider, sys.config.getEventStreamWatchPath())
+	es.retryInterval = 20 * time.Millisecond
 	ref, err := sys.SpawnNamed(func() Actor { return es }, "events")
 	if err != nil {
 		t.Fatal(err)
@@ -68,30 +70,35 @@ func TestEventRetryUsesCurrentSubscriptionState(t *testing.T) {
 	es := newEventStream(1, provider, sys.config.getEventStreamWatchPath())
 	proc := buildProcessor(sys, newOpts(func() Actor { return es }, withOptsDirectSelf("events", sys.addr, sys)))
 	sys.registry.register(proc.self().ID(), proc)
-	// Run transitions directly; any timer tick stays queued until the test finishes.
+	// Run transitions synchronously without starting the background worker.
 	proc.scheduler.drainStatus.Store(int32(drainRunning))
 	defer es.PreStop()
 	subscriber := newDirectActorRef(defaultLocalKind, "subscriber", sys.addr, sys)
 	subscribe := &message.Subscribe{ActorId: subscriber.ID(), EventName: "event"}
 	unsubscribe := &message.Unsubscribe{ActorId: subscriber.ID(), EventName: "event"}
-	es.subscribe(nil, subscribe)     // Put fails, retry scheduled
-	es.unsubscribe(nil, unsubscribe) // Delete fails, desired state becomes absent
-	es.retryRegistrations()
+	es.subscribe(nil, subscribe)
+	es.syncPendingOnce(context.Background()) // Put fails, stays pending
+	es.unsubscribe(nil, unsubscribe)         // desired state becomes absent
+	es.syncPendingOnce(context.Background()) // Delete fails, stays pending
+	es.syncPendingOnce(context.Background()) // Retry executes Delete and succeeds
 	if provider.has(es.getEventNamePath("event")) {
 		t.Fatal("retry re-registered an unsubscribed event")
 	}
-	if es.cancelRetry != nil {
-		t.Fatal("successful retry retained timer")
+	if es.pendingSyncCount() != 0 {
+		t.Fatal("successful retry retained pending state")
 	}
 	es.subscribe(nil, subscribe)
+	es.syncPendingOnce(context.Background())
 	provider.failedDelete.Store(false)
-	es.unsubscribe(nil, unsubscribe) // deletion fails again
-	es.subscribe(nil, subscribe)     // successful re-subscription cancels the failed delete
-	es.retryRegistrations()          // a tick already queued before cancellation
+	es.unsubscribe(nil, unsubscribe)
+	es.syncPendingOnce(context.Background()) // deletion fails
+	es.subscribe(nil, subscribe)             // desired state flips back to registered
+	es.syncPendingOnce(context.Background()) // succeeds as Put
+	es.syncPendingOnce(context.Background()) // redundant pass is a no-op
 	if !provider.has(es.getEventNamePath("event")) {
 		t.Fatal("stale tick deleted re-subscribed event")
 	}
-	if len(es.pendingEventSync) != 0 || es.cancelRetry != nil {
+	if es.pendingSyncCount() != 0 {
 		t.Fatal("successful operation retained failed registration")
 	}
 }
@@ -103,10 +110,14 @@ type blockedRetryProvider struct {
 	release chan struct{}
 }
 
-func (p *blockedRetryProvider) registerEventStream(string, string) error {
+func (p *blockedRetryProvider) registerEventStream(ctx context.Context, _ string, _ string) error {
 	if p.calls.Add(1) == 2 {
 		close(p.entered)
-		<-p.release
+		select {
+		case <-p.release:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
 	return errors.New("etcd unavailable")
 }
@@ -119,17 +130,27 @@ func TestSlowEventRetryDoesNotAccumulateAndShutdownStopsRetry(t *testing.T) {
 	unblock := sync.OnceFunc(func() { close(provider.release) })
 	defer unblock()
 	es := newEventStream(1, provider, sys.config.getEventStreamWatchPath())
+	es.retryInterval = 20 * time.Millisecond
 	ref, err := sys.SpawnNamed(func() Actor { return es }, "slow-retry")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer sys.Poison(ref)
 	sys.eventStream = ref
-	sub := newDirectActorRef(defaultLocalKind, "subscriber", sys.addr, sys)
+	seen := make(chan string, 1)
+	sub, err := sys.SpawnNamed(func() Actor { return &subscriberActor{seen: seen} }, "subscriber")
+	if err != nil {
+		t.Fatal(err)
+	}
 	sys.Subscribe(sub, &message.ErrCode{})
 	receiveTestValue(t, provider.entered)
-	// Keep the retry RPC in progress across two further timer ticks.
-	time.Sleep(2200 * time.Millisecond)
+	// Even while etcd sync is blocked, local PublishLocal delivers immediately without blocking!
+	sys.PublishLocal(&message.ErrCode{Code: 7, Des: "local"})
+	if got := receiveTestValue(t, seen); got != sub.ID() {
+		t.Fatalf("local publish blocked by slow etcd sync, got %q", got)
+	}
+	// Keep the retry RPC in progress across several retry intervals.
+	time.Sleep(100 * time.Millisecond)
 	proc := sys.registry.lookup(ref.ID()).(*processorMailBox)
 	if queued := proc.mailbox.Len(); queued != 0 {
 		t.Fatalf("slow retry accumulated %d messages", queued)
@@ -146,36 +167,6 @@ func TestSlowEventRetryDoesNotAccumulateAndShutdownStopsRetry(t *testing.T) {
 	}
 }
 
-func TestEventRetryRecoversFromFullMailbox(t *testing.T) {
-	sys := newTestSystem(t)
-	sys.logger.Store(discardLogger())
-	provider := &retryEventProvider{}
-	es := newEventStream(1, provider, sys.config.getEventStreamWatchPath())
-	proc := buildProcessor(sys, newOpts(func() Actor { return es }, withOptsDirectSelf("full-retry", sys.addr, sys), WithMailboxSize(1), WithMailboxMaxSize(1)))
-	sys.registry.register(proc.self().ID(), proc)
-	proc.scheduler.drainStatus.Store(int32(drainRunning)) // leave Initialize filling the mailbox
-	defer es.PreStop()
-	sub := newDirectActorRef(defaultLocalKind, "subscriber", sys.addr, sys)
-	es.subscribe(nil, &message.Subscribe{ActorId: sub.ID(), EventName: "event"})
-	time.Sleep(1200 * time.Millisecond) // first timer tick cannot enter
-	if es.retryPending.Load() {
-		t.Fatal("overflow left retry marked pending")
-	}
-	proc.mailbox.Pop()
-	waitFor(t, func() bool { return proc.mailbox.Len() == 1 }, "retry admission after capacity becomes available")
-	ctx, _ := proc.mailbox.Pop()
-	if _, ok := ctx.Message().(*message.RetryEventRegistrations); !ok {
-		t.Fatal("expected retry tick")
-	}
-	es.Receive(ctx)
-	if !provider.has(es.getEventNamePath("event")) {
-		t.Fatal("registration never recovered after mailbox overflow")
-	}
-	if es.retryPending.Load() || es.cancelRetry != nil {
-		t.Fatal("successful retry retained pending state or timer")
-	}
-}
-
 // uncertainEventProvider can apply a Put but lose its response, as with an RPC
 // timeout. The caller cannot safely infer that the remote key is absent.
 type uncertainEventProvider struct {
@@ -185,19 +176,19 @@ type uncertainEventProvider struct {
 	puts, deletes int
 }
 
-func (p *uncertainEventProvider) registerEventStream(key, value string) error {
+func (p *uncertainEventProvider) registerEventStream(ctx context.Context, key, value string) error {
 	p.puts++
 	if p.applyPut {
-		_ = p.eventStreamProvider.registerEventStream(key, value)
+		_ = p.eventStreamProvider.registerEventStream(ctx, key, value)
 	}
 	return errors.New("Put response unavailable")
 }
-func (p *uncertainEventProvider) unregisterEventStream(key string) error {
+func (p *uncertainEventProvider) unregisterEventStream(ctx context.Context, key string) error {
 	p.deletes++
 	if p.failDelete {
 		return errors.New("Delete failed")
 	}
-	return p.eventStreamProvider.unregisterEventStream(key)
+	return p.eventStreamProvider.unregisterEventStream(ctx, key)
 }
 
 func newSerialEventStream(t *testing.T, provider clusterProvider) (*System, *eventStream) {
@@ -207,7 +198,7 @@ func newSerialEventStream(t *testing.T, provider clusterProvider) (*System, *eve
 	es := newEventStream(1, provider, sys.config.getEventStreamWatchPath())
 	proc := buildProcessor(sys, newOpts(func() Actor { return es }, withOptsDirectSelf("serial-events", sys.addr, sys)))
 	sys.registry.register(proc.self().ID(), proc)
-	// Run actor transitions synchronously. Timer callbacks can only enqueue.
+	// Run actor transitions synchronously.
 	proc.scheduler.drainStatus.Store(int32(drainRunning))
 	t.Cleanup(es.PreStop)
 	return sys, es
@@ -227,30 +218,32 @@ func TestUnsubscribeReplacesFailedRegistrationWithDeletion(t *testing.T) {
 			sys, es := newSerialEventStream(t, provider)
 			id := newDirectActorRef(defaultLocalKind, "subscriber", sys.addr, sys).ID()
 			es.subscribe(nil, &message.Subscribe{ActorId: id, EventName: "event"})
-			if len(es.pendingEventSync) != 1 {
+			es.syncPendingOnce(context.Background())
+			if es.pendingSyncCount() != 1 {
 				t.Fatal("failed registration was not tracked")
 			}
 			es.unsubscribe(nil, &message.Unsubscribe{ActorId: id, EventName: "event"})
 			if len(es.sub["event"]) != 0 {
 				t.Fatal("canceled subscriber retained")
 			}
+			es.syncPendingOnce(context.Background())
 			if tc.deleteFails {
-				if len(es.pendingEventSync) != 1 {
+				if es.pendingSyncCount() != 1 {
 					t.Fatal("failed deletion was forgotten")
 				}
 				provider.failDelete = false
-				es.retryRegistrations()
+				es.syncPendingOnce(context.Background())
 			}
-			if len(es.pendingEventSync) != 0 || es.cancelRetry != nil {
+			if es.pendingSyncCount() != 0 {
 				t.Fatal("successful cancellation retained retry work")
 			}
 			if provider.has(es.getEventNamePath("event")) {
 				t.Fatal("remote subscription survived cancellation")
 			}
 			puts, deletes := provider.puts, provider.deletes
-			es.retryRegistrations() // a tick already queued before cancellation
+			es.syncPendingOnce(context.Background()) // redundant pass after cancellation
 			if provider.puts != puts || provider.deletes != deletes {
-				t.Fatal("stale tick replayed a canceled operation")
+				t.Fatal("stale pass replayed a canceled operation")
 			}
 			if provider.puts != 1 {
 				t.Fatal("canceled registration was retried as Put")
@@ -265,16 +258,17 @@ func TestUnsubscribeKeepsRegistrationRetryForRemainingSubscriber(t *testing.T) {
 	first := newDirectActorRef(defaultLocalKind, "first", sys.addr, sys).ID()
 	second := newDirectActorRef(defaultLocalKind, "second", sys.addr, sys).ID()
 	es.subscribe(nil, &message.Subscribe{ActorId: first, EventName: "event"})
+	es.syncPendingOnce(context.Background())
 	es.subscribe(nil, &message.Subscribe{ActorId: second, EventName: "event"})
 	es.unsubscribe(nil, &message.Unsubscribe{ActorId: first, EventName: "event"})
-	if len(es.pendingEventSync) != 1 {
+	if es.pendingSyncCount() != 1 {
 		t.Fatal("cancellation discarded retry needed by another subscriber")
 	}
-	es.retryRegistrations()
+	es.syncPendingOnce(context.Background())
 	if !provider.has(es.getEventNamePath("event")) || provider.deletes.Load() != 0 {
 		t.Fatal("remaining subscriber lost registration")
 	}
-	if len(es.pendingEventSync) != 0 || es.cancelRetry != nil {
+	if es.pendingSyncCount() != 0 {
 		t.Fatal("successful registration retained retry work")
 	}
 }

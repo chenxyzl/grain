@@ -241,7 +241,7 @@ func TestAskPanicRestoresExecutionBeforeRecover(t *testing.T) {
 	}
 	p.poison()
 	waitFor(t, func() bool { return p.lifecycleIs(actorStopped) }, "panic recovery to drain")
-	if sys.pending.replies.Count() != 0 {
+	if sys.pending.count() != 0 {
 		t.Fatal("pending request leaked")
 	}
 }
@@ -633,7 +633,7 @@ func TestPendingShutdownRacesReplyAndCancel(t *testing.T) {
 		// A late/duplicate reply after cleanup must be harmless.
 		sys.pending.deliverReply(req.id, response)
 	}
-	if sys.pending.replies.Count() != 0 {
+	if sys.pending.count() != 0 {
 		t.Fatal("pending requests leaked after shutdown cleanup")
 	}
 	if sys.registerAsk(sys.nextSnId()) != nil {

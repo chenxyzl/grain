@@ -1,6 +1,8 @@
 package grain
 
 import (
+	"fmt"
+
 	"github.com/chenxyzl/grain/internal/ghelper"
 	"github.com/chenxyzl/grain/internal/message"
 )
@@ -24,7 +26,7 @@ type execution struct {
 }
 
 func (call *execution) invoke(ctx Context) {
-	defer call.recoverPanic()
+	defer call.recoverInvokePanic(ctx)
 	p := call.scheduler.processor
 	if ctx.Target() == p.self() {
 		switch ctx.Message().(type) {
@@ -43,6 +45,16 @@ func (call *execution) invoke(ctx Context) {
 func (call *execution) stop() {
 	defer call.recoverPanic()
 	call.scheduler.processor.lifecycle.stop(call)
+}
+func (call *execution) recoverInvokePanic(ctx Context) {
+	if failure := recover(); failure != nil {
+		call.reportPanic(failure)
+		if call.callKind == callReceive && ctx != nil {
+			if sender := ctx.Sender(); sender != nil && sender.isAsk() {
+				ctx.ReplyError(fmt.Errorf("actor panic: %v", failure))
+			}
+		}
+	}
 }
 func (call *execution) recoverPanic() {
 	if failure := recover(); failure != nil {

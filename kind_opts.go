@@ -17,6 +17,7 @@ const (
 	// overflow to a dead letter instead of blocking the sender.
 	defaultMailboxMaxSize = 4096
 	defaultRegisterTimes  = 3
+	maxRegisterBackoff    = 30 * time.Second
 )
 
 // The grain registration key is the cluster's single-activation lock: setTxn is create-only, so
@@ -27,41 +28,80 @@ const (
 // into an unconditional delete, letting the loser free the winner's lock and the grain run twice.
 var (
 	defaultRegisterToCluster = func(clusterProvider activationRegistry, config *config, ref ActorRef) error {
-		//register to cluster
-		if slices.Contains(config.state.Kinds, ref.Kind()) {
-			// defaultRegisterTimes attempts with 0/100/200ms backoff. The sleep sits BETWEEN
-			// attempts only, so a doomed run does not burn a final wait with Started() blocked.
-			for i := range defaultRegisterTimes {
-				if i > 0 {
-					time.Sleep(time.Millisecond * 100 * (1 << (i - 1)))
-				}
-				ok, err := clusterProvider.setTxn(config.getActorRegisterName(ref), config.state.Address)
-				if err != nil {
-					if i+1 == defaultRegisterTimes {
-						return fmt.Errorf("register %s: %w", ref.ID(), err)
+		// Only cluster grains hold single-activation locks in etcd. A local direct actor whose
+		// custom WithKindName happens to match a cluster kind must never register in etcd.
+		if !ref.isCluster() || !slices.Contains(config.state.Kinds, ref.Kind()) {
+			return nil
+		}
+		attempts := config.clusterRegisterAttempts
+		if attempts < 1 {
+			attempts = defaultRegisterTimes
+		}
+		backoff := config.clusterRegisterBackoff
+		if backoff <= 0 {
+			backoff = defaultRegisterBackoff
+		}
+		maxBackoff := max(backoff, maxRegisterBackoff)
+		wait := backoff
+		// Backoff sits BETWEEN attempts only, so a doomed run does not burn a final wait with
+		// Started() blocked. Abort immediately when the owning system enters shutdown (via
+		// stoppingChan, NOT Done(), because Done() only closes after actor drain finishes).
+		for i := range attempts {
+			sys := ref.ownerSystem()
+			if sys != nil && sys.isStopping() {
+				return ErrSystemStopping
+			}
+			if i > 0 {
+				timer := time.NewTimer(wait)
+				if sys != nil {
+					if stopCh := sys.stoppingChan(); stopCh != nil {
+						select {
+						case <-timer.C:
+						case <-stopCh:
+							timer.Stop()
+							return ErrSystemStopping
+						}
+					} else {
+						<-timer.C
 					}
-					continue
+				} else {
+					<-timer.C
 				}
-				if ok {
-					return nil
+				if sys != nil && sys.isStopping() {
+					return ErrSystemStopping
+				}
+				if wait < maxBackoff/2 {
+					wait *= 2
+				} else {
+					wait = maxBackoff
 				}
 			}
-			return fmt.Errorf("failed register cluster actor to clusterProvider, ref:%v", ref.ID())
+			ok, err := clusterProvider.setTxn(config.getActorRegisterName(ref), config.state.Address)
+			if err != nil {
+				if i+1 == attempts {
+					return fmt.Errorf("register %s: %w", ref.ID(), err)
+				}
+				continue
+			}
+			if ok {
+				return nil
+			}
 		}
-		return nil
+		return fmt.Errorf("failed register cluster actor to clusterProvider, ref:%v", ref.ID())
 	}
 	defaultUnregisterFromCluster = func(clusterProvider activationRegistry, config *config, ref ActorRef) error {
 		//unRegister from cluster
-		if slices.Contains(config.state.Kinds, ref.Kind()) {
-			// Reported, not swallowed: a failed de-registration leaves a stale routing entry
-			// pointing at an actor that no longer exists, so peers keep sending to it.
-			ok, err := clusterProvider.removeTxn(config.getActorRegisterName(ref), config.state.Address)
-			if err != nil {
-				return fmt.Errorf("unregister %s: %w", ref.ID(), err)
-			}
-			if !ok {
-				return fmt.Errorf("failed unregister cluster actor from clusterProvider, ref:%v", ref.ID())
-			}
+		if !ref.isCluster() || !slices.Contains(config.state.Kinds, ref.Kind()) {
+			return nil
+		}
+		// Reported, not swallowed: a failed de-registration leaves a stale routing entry
+		// pointing at an actor that no longer exists, so peers keep sending to it.
+		ok, err := clusterProvider.removeTxn(config.getActorRegisterName(ref), config.state.Address)
+		if err != nil {
+			return fmt.Errorf("unregister %s: %w", ref.ID(), err)
+		}
+		if !ok {
+			return fmt.Errorf("failed unregister cluster actor from clusterProvider, ref:%v", ref.ID())
 		}
 		return nil
 	}
@@ -71,10 +111,12 @@ type ActorOption func(*actorOptions)
 
 type actorOptions struct {
 	kindErr           error
+	idleTimeoutErr    error
 	invalidOption     bool
 	producer          Producer
 	mailboxInitSize   int
 	mailboxMaxSize    int
+	idleTimeout       time.Duration
 	kind              string
 	poisonFirstOnQuit bool
 	selfRef           ActorRef
@@ -107,6 +149,9 @@ func newOpts(p Producer, opts ...ActorOption) actorOptions {
 func (o actorOptions) validate() error {
 	if o.kindErr != nil {
 		return o.kindErr
+	}
+	if o.idleTimeoutErr != nil {
+		return o.idleTimeoutErr
 	}
 	if o.invalidOption {
 		return fmt.Errorf("grain: nil actor option")

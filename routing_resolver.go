@@ -13,9 +13,25 @@ type routingResolver struct {
 }
 type routingGeneration struct {
 	version int64
-	nodes   []nodeState // immutable provider snapshot, paired with version
-	streams sync.Map    // destination address -> local stream ActorRef, never processor
+	nodes   []nodeState         // immutable provider snapshot, paired with version
+	byKind  map[string][]string // kind -> non-empty candidate node addresses, built once per generation
+	streams sync.Map            // destination address -> local stream ActorRef, never processor
 }
+
+func newRoutingGeneration(version int64, nodes []nodeState) *routingGeneration {
+	byKind := make(map[string][]string)
+	for i := range nodes {
+		node := &nodes[i]
+		if node.Address == "" {
+			continue
+		}
+		for _, kind := range node.Kinds {
+			byKind[kind] = append(byKind[kind], node.Address)
+		}
+	}
+	return &routingGeneration{version: version, nodes: nodes, byKind: byKind}
+}
+
 type actorRouteCache struct {
 	entry atomic.Pointer[cachedActorRoute]
 	mu    sync.Mutex
@@ -48,7 +64,7 @@ func (r *routingResolver) currentGeneration(provider nodeDirectory) *routingGene
 	if current != nil && current.version >= snapshotVersion {
 		return current
 	}
-	next := &routingGeneration{version: snapshotVersion, nodes: nodes}
+	next := newRoutingGeneration(snapshotVersion, nodes)
 	r.generation.Store(next)
 	return next
 }
@@ -92,7 +108,7 @@ func (r *routingResolver) resolveMiss(sys *System, generation *routingGeneration
 		if !target.isCluster() {
 			return resolvedRoute{}
 		}
-		route.address = sys.addrHash.resolveAddress(generation.nodes, target.Kind(), target.Name())
+		route.address = sys.addrHash.resolveAddressFromAddrs(generation.byKind[target.Kind()], target.Name())
 	}
 	if (direct || route.address != "") && route.address != sys.addr {
 		route.stream = generation.streamRef(sys, route.address)

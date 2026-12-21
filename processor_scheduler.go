@@ -57,11 +57,18 @@ func (s *mailboxScheduler) invoke(call *execution, ctx Context) {
 	s.unfinishedCalls.Add(1)
 	s.executionGate.enter(call)
 	defer func() {
+		if s.processor.idleTimeout > 0 {
+			s.processor.markActive()
+		}
 		s.executionGate.leave()
 		remaining := s.unfinishedCalls.Add(-1)
 		// The successor may already have parked while this call awaited its reply.
-		if call.drainOwnershipTransferred && remaining == 0 && s.processor.lifecycle.stopRequested.Load() {
-			s.schedule()
+		if call.drainOwnershipTransferred && remaining == 0 {
+			if s.processor.lifecycle.stopRequested.Load() {
+				s.schedule()
+			} else if s.processor.idleTimeout > 0 {
+				s.processor.ensureIdleTimerArmed()
+			}
 		}
 	}()
 	call.invoke(ctx)
@@ -74,6 +81,11 @@ func (s *mailboxScheduler) finishDraining(call *execution) {
 	if call.drainOwnershipTransferred {
 		return
 	}
+	// Refresh monotonic activity timestamp BEFORE publishing drainIdle so an idle timer
+	// observing drainIdle is guaranteed to see the activity that just completed.
+	if s.processor.idleTimeout > 0 {
+		s.processor.markActive()
+	}
 	if !s.drainStatus.CompareAndSwap(int32(drainRunning), int32(drainIdle)) {
 		return
 	}
@@ -81,6 +93,10 @@ func (s *mailboxScheduler) finishDraining(call *execution) {
 	// after the CAS prevents a lost wakeup. Do not spin while calls are suspended.
 	if s.processor.mailbox.Len() > 0 || s.stopReady() {
 		s.schedule()
+		return
+	}
+	if s.processor.idleTimeout > 0 && s.unfinishedCalls.Load() == 0 {
+		s.processor.ensureIdleTimerArmed()
 	}
 }
 func (s *mailboxScheduler) stopIfIdle(call *execution) {

@@ -2,34 +2,62 @@ package grain
 
 import (
 	"sync"
+	"unsafe"
 
 	"github.com/chenxyzl/grain/internal/message"
-	"github.com/chenxyzl/grain/internal/safemap"
 	"google.golang.org/protobuf/proto"
 )
 
-type pendingRequests struct {
-	replies safemap.ConcurrentMap[uint64, chan proto.Message]
-	mu      sync.RWMutex
+const pendingShardCount = 32
+
+type pendingShardBody struct {
+	mu      sync.Mutex
 	closed  bool
+	replies map[uint64]chan proto.Message
 }
 
-func newPendingRequests() pendingRequests {
-	return pendingRequests{replies: safemap.NewIntC[uint64, chan proto.Message]()}
+// pendingShard spaces adjacent shards 64 bytes apart (on both 32-bit and 64-bit targets)
+// so neighboring shard mutexes never share a 64-byte cache line. Per-shard closed flags
+// eliminate the global RWMutex that previously contended across all cores on concurrent Asks,
+// while preserving exact linearizability with wakePendingAsks.
+type pendingShard struct {
+	pendingShardBody
+	_ [64 - unsafe.Sizeof(pendingShardBody{})%64]byte
 }
 
-// registerAsk holds a shared admission lock through insertion. The pending map
-// synchronizes concurrent writes itself; only shutdown needs exclusive admission
-// to close registration and snapshot every remaining accepted waiter.
+type pendingRequests struct {
+	shards [pendingShardCount]pendingShard
+}
+
+func (p *pendingRequests) init() {
+	for i := range p.shards {
+		p.shards[i].replies = make(map[uint64]chan proto.Message)
+	}
+}
+
+func (p *pendingRequests) shard(snId uint64) *pendingShard {
+	return &p.shards[snId&(pendingShardCount-1)]
+}
+
+// registerAsk checks admission and inserts the waiter under one shard mutex.
+// Each Ask touches only its own shard; shutdown locks shards sequentially to
+// close registration and snapshot remaining waiters.
 func (x *System) registerAsk(snId uint64) chan proto.Message {
-	p := &x.pending
-	p.mu.RLock()
-	defer p.mu.RUnlock()
-	if p.closed || x.isStopping() {
+	if x.isStopping() {
 		return nil
 	}
+	s := x.pending.shard(snId)
+	s.mu.Lock()
+	if s.closed || x.isStopping() {
+		s.mu.Unlock()
+		return nil
+	}
+	if s.replies == nil {
+		s.replies = make(map[uint64]chan proto.Message)
+	}
 	ch := make(chan proto.Message, 1)
-	p.replies.Set(snId, ch)
+	s.replies[snId] = ch
+	s.mu.Unlock()
 	return ch
 }
 
@@ -37,7 +65,14 @@ func (x *System) registerAsk(snId uint64) chan proto.Message {
 // have filled the cap-1 channel; a late/duplicate response must never block the
 // replying actor. Timed-out callers unregister before waiting to resume.
 func (p *pendingRequests) deliverReply(snId uint64, msg proto.Message) {
-	if ch, ok := p.replies.Pop(snId); ok {
+	s := p.shard(snId)
+	s.mu.Lock()
+	ch, ok := s.replies[snId]
+	if ok {
+		delete(s.replies, snId)
+	}
+	s.mu.Unlock()
+	if ok {
 		select {
 		case ch <- msg:
 		default: // already carries a poison/reply nobody will read; the Ask is over
@@ -47,20 +82,45 @@ func (p *pendingRequests) deliverReply(snId uint64, msg proto.Message) {
 
 // cancelAsk removes the pending entry (Ask finished or timed out). Idempotent.
 func (p *pendingRequests) cancelAsk(snId uint64) {
-	p.replies.Remove(snId)
+	s := p.shard(snId)
+	s.mu.Lock()
+	delete(s.replies, snId)
+	s.mu.Unlock()
 }
 
-// wakePendingAsks closes registration before taking the snapshot. A racing Ask
-// either completes insertion before the snapshot or is refused. Reply/cancel may
-// remove entries concurrently under the map locks; reply delivery and wakeup are
-// non-blocking, and canceled callers no longer need a wakeup. Lock order is always
-// admission lock then map shard lock; no map callback acquires admission.
+func (p *pendingRequests) count() int {
+	total := 0
+	for i := range p.shards {
+		s := &p.shards[i]
+		s.mu.Lock()
+		total += len(s.replies)
+		s.mu.Unlock()
+	}
+	return total
+}
+
+func (p *pendingRequests) has(snId uint64) bool {
+	s := p.shard(snId)
+	s.mu.Lock()
+	_, ok := s.replies[snId]
+	s.mu.Unlock()
+	return ok
+}
+
+// wakePendingAsks closes registration on every shard and collects all active waiters
+// before waking them outside all locks. A racing registerAsk on shard i either completes
+// before shard i is closed (and is collected) or observes s.closed == true and is refused.
 func (p *pendingRequests) wakePendingAsks() {
-	p.mu.Lock()
-	p.closed = true
 	var replies []chan proto.Message
-	p.replies.IterCb(func(_ uint64, reply chan proto.Message) { replies = append(replies, reply) })
-	p.mu.Unlock()
+	for i := range p.shards {
+		s := &p.shards[i]
+		s.mu.Lock()
+		s.closed = true
+		for _, reply := range s.replies {
+			replies = append(replies, reply)
+		}
+		s.mu.Unlock()
+	}
 	for _, reply := range replies {
 		select {
 		case reply <- message.WithErrCode(message.CodeSystemStopping, "actor system is stopping"):

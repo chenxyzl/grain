@@ -6,6 +6,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"strconv"
 
 	"github.com/chenxyzl/grain/internal/ghelper"
 	"github.com/chenxyzl/grain/internal/gonet"
@@ -18,6 +19,7 @@ import (
 type iRpcReceiver func(envelope *Envelope)
 
 type RpcService struct {
+	UnimplementedRemotingServer
 	workerDone   chan struct{}
 	iRpcReceiver iRpcReceiver
 	// onFatal reports a Serve failure to the owner. Serve runs on its own goroutine with nothing
@@ -27,23 +29,37 @@ type RpcService struct {
 	//
 	logger *slog.Logger
 	//listenAddr is what Start() binds; addr is what peers are told to dial — deliberately
-	//not the same string, see advertiseHost().
-	listenAddr string
-	addr       string
-	gs         *grpc.Server
+	//not the same string, see advertiseHost(). advertiseAddr, when set, overrides the peer address.
+	listenAddr    string
+	advertiseAddr string
+	addr          string
+	serverOptions []grpc.ServerOption
+	gs            *grpc.Server
 }
 
 // NewRpcServer builds the node's inbound grpc server. listenAddr is the host:port to bind;
 // "" means ":0" — every interface, kernel-assigned port. onFatal, when non-nil, is called if Serve
 // returns an unexpected error; it must not block. A nil logger selects slog.Default().
-func NewRpcServer(iRpcReceiver iRpcReceiver, listenAddr string, onFatal func(error), logger *slog.Logger) *RpcService {
+func NewRpcServer(iRpcReceiver iRpcReceiver, listenAddr string, onFatal func(error), logger *slog.Logger, serverOptions ...grpc.ServerOption) *RpcService {
 	if listenAddr == "" {
 		listenAddr = ":0"
 	}
 	if logger == nil {
 		logger = slog.Default()
 	}
-	return &RpcService{iRpcReceiver: iRpcReceiver, listenAddr: listenAddr, onFatal: onFatal, logger: logger}
+	return &RpcService{
+		iRpcReceiver:  iRpcReceiver,
+		listenAddr:    listenAddr,
+		onFatal:       onFatal,
+		logger:        logger,
+		serverOptions: serverOptions,
+	}
+}
+
+// SetAdvertiseAddr sets an explicit host:port advertised to peers (useful behind NAT or port
+// mapping). If its port is "0", the kernel-assigned listen port is substituted on Start().
+func (x *RpcService) SetAdvertiseAddr(addr string) {
+	x.advertiseAddr = addr
 }
 
 func (x *RpcService) Listen(server Remoting_ListenServer) error {
@@ -77,10 +93,6 @@ func (x *RpcService) Listen(server Remoting_ListenServer) error {
 	}
 }
 
-func (x *RpcService) mustEmbedUnimplementedRemotingServer() {
-	x.Logger().Info("mustEmbedUnimplementedRemotingServer")
-}
-
 func (x *RpcService) Start() error {
 	lis, err := net.Listen("tcp", x.listenAddr)
 	if err != nil {
@@ -91,11 +103,15 @@ func (x *RpcService) Start() error {
 		_ = lis.Close()
 		return fmt.Errorf("parse listen addr err: %w", err)
 	}
-	x.addr = net.JoinHostPort(x.advertiseHost(), port)
+	x.addr, err = x.resolveAdvertiseAddr(port)
+	if err != nil {
+		_ = lis.Close()
+		return err
+	}
 	x.logger = x.logger.With("rpcService", x.addr)
 	// Server and err MUST stay in locals: Stop() nils x.gs concurrently, so reading the field
 	// in the goroutine can hand Serve a nil *grpc.Server — a panic nothing recovers.
-	gs := grpc.NewServer()
+	gs := grpc.NewServer(x.serverOptions...)
 	x.gs = gs
 	RegisterRemotingServer(gs, x)
 	x.workerDone = make(chan struct{})
@@ -121,9 +137,35 @@ func (x *RpcService) Start() error {
 	return nil
 }
 
+func (x *RpcService) resolveAdvertiseAddr(listenPort string) (string, error) {
+	if x.advertiseAddr == "" {
+		return net.JoinHostPort(x.advertiseHost(), listenPort), nil
+	}
+	host, port, err := net.SplitHostPort(x.advertiseAddr)
+	if err != nil {
+		return "", fmt.Errorf("invalid advertise addr %q: %w", x.advertiseAddr, err)
+	}
+	if host == "" || host == "0.0.0.0" || host == "::" {
+		host = x.advertiseHost()
+	}
+	if port == "" {
+		return "", fmt.Errorf("invalid advertise addr %q: missing port", x.advertiseAddr)
+	}
+	portNum, err := strconv.ParseUint(port, 10, 16)
+	if err != nil {
+		return "", fmt.Errorf("invalid advertise addr %q: invalid port %q", x.advertiseAddr, port)
+	}
+	if portNum == 0 {
+		port = listenPort
+	} else {
+		port = strconv.FormatUint(portNum, 10)
+	}
+	return net.JoinHostPort(host, port), nil
+}
+
 // advertiseHost picks the host peers are told to dial. A wildcard bind reports "[::]", which
 // no peer can dial, so a reachable inner IP is substituted (loopback if there is none); an
-// explicit host is advertised as given. Neither helps behind NAT — no advertise option yet.
+// explicit host is advertised as given.
 func (x *RpcService) advertiseHost() string {
 	switch host, _, err := net.SplitHostPort(x.listenAddr); {
 	case err != nil:

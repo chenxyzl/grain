@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -65,7 +66,10 @@ func NewSystem(clusterName string, opts ...Option) (*System, error) {
 }
 
 func newSystem(cfg *config) *System {
-	sys := &System{config: cfg, lifecycle: systemLifecycle{done: make(chan struct{})}}
+	sys := &System{config: cfg, lifecycle: systemLifecycle{
+		stopping: make(chan struct{}),
+		done:     make(chan struct{}),
+	}}
 	// left nil when unconfigured, so Logger() resolves the process default per call
 	if l := sys.config.logger; l != nil {
 		sys.logger.Store(l)
@@ -74,10 +78,18 @@ func newSystem(cfg *config) *System {
 	sys.clusterProvider = &providerEtcd{}
 
 	sys.addrHash = newAddrHash()
-	sys.pending = newPendingRequests()
+	sys.pending.init()
 	return sys
 }
 func (x *System) nextSnId() uint64 { return atomic.AddUint64(&x.askId, 1) }
+
+// NodeInfo is an immutable snapshot view of a cluster member.
+type NodeInfo struct {
+	NodeID  uint64
+	Address string
+	Version string
+	Kinds   []string
+}
 
 // Cluster node info and per-node ext data, forwarded to the provider, which stays internal.
 func (x *System) NodeID() uint64 {
@@ -86,20 +98,73 @@ func (x *System) NodeID() uint64 {
 	}
 	return x.config.state.NodeId
 }
-func (x *System) NodeExtData(subKey string) (string, error) {
+
+// Addr returns the advertised gRPC host:port of this node once started, or "" before Start.
+func (x *System) Addr() string {
+	if !x.lifecycle.current().servicesAvailable() {
+		return ""
+	}
+	return x.addr
+}
+
+// Members returns a copy of the currently known cluster members.
+func (x *System) Members() []NodeInfo {
+	if !x.lifecycle.current().servicesAvailable() || x.clusterProvider == nil {
+		return nil
+	}
+	nodes, _ := x.clusterProvider.nodeSnapshot()
+	out := make([]NodeInfo, len(nodes))
+	for i := range nodes {
+		out[i] = NodeInfo{
+			NodeID:  nodes[i].NodeId,
+			Address: nodes[i].Address,
+			Version: nodes[i].Version,
+			Kinds:   slices.Clone(nodes[i].Kinds),
+		}
+	}
+	return out
+}
+
+// ActorCount returns the number of actors currently registered on this node.
+func (x *System) ActorCount() int {
+	return x.registry.processes.Count()
+}
+
+// PendingAskCount returns the number of in-flight Ask requests awaiting replies on this node.
+func (x *System) PendingAskCount() int {
+	return x.pending.count()
+}
+
+// LookupNodeExtData reads this node's ext data under subKey, distinguishing an absent key
+// (found == false) from an empty stored value (found == true, val == "").
+func (x *System) LookupNodeExtData(subKey string) (val string, found bool, err error) {
 	if err := x.admissionError(); err != nil {
-		return "", err
+		return "", false, err
+	}
+	if err := validateNodeExtSubKey(subKey, false); err != nil {
+		return "", false, err
 	}
 	return x.clusterProvider.nodeExtData(subKey)
 }
+
+func (x *System) NodeExtData(subKey string) (string, error) {
+	val, _, err := x.LookupNodeExtData(subKey)
+	return val, err
+}
 func (x *System) SetNodeExtData(subKey string, val string) error {
 	if err := x.admissionError(); err != nil {
+		return err
+	}
+	if err := validateNodeExtSubKey(subKey, false); err != nil {
 		return err
 	}
 	return x.clusterProvider.setNodeExtData(subKey, val)
 }
 func (x *System) RemoveNodeExtData(subKey string) error {
 	if err := x.admissionError(); err != nil {
+		return err
+	}
+	if err := validateNodeExtSubKey(subKey, false); err != nil {
 		return err
 	}
 	return x.clusterProvider.removeNodeExtData(subKey)
@@ -115,12 +180,20 @@ const (
 type NodeEvent struct {
 	Type       NodeEventType
 	Key, Value string
+	SubKey     string
+	NodeID     uint64
 }
 
 // WatchNodeExtData blocks while delivering the initial snapshot and subsequent changes.
 // Cancel ctx to release the watch. Handlers run serially on the calling goroutine.
 func (x *System) WatchNodeExtData(ctx context.Context, subKey string, f func(NodeEvent)) error {
+	if ctx == nil {
+		return errors.New("grain: nil context")
+	}
 	if err := x.admissionError(); err != nil {
+		return err
+	}
+	if err := validateNodeExtSubKey(subKey, true); err != nil {
 		return err
 	}
 	if f == nil {
