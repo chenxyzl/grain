@@ -52,20 +52,16 @@ var (
 				return ErrSystemStopping
 			}
 			if i > 0 {
-				timer := time.NewTimer(wait)
+				var stopCh <-chan struct{}
 				if sys != nil {
-					if stopCh := sys.stoppingChan(); stopCh != nil {
-						select {
-						case <-timer.C:
-						case <-stopCh:
-							timer.Stop()
-							return ErrSystemStopping
-						}
-					} else {
-						<-timer.C
-					}
-				} else {
-					<-timer.C
+					stopCh = sys.stoppingChan()
+				}
+				timer := time.NewTimer(wait)
+				select {
+				case <-timer.C:
+				case <-stopCh:
+					timer.Stop()
+					return ErrSystemStopping
 				}
 				if sys != nil && sys.isStopping() {
 					return ErrSystemStopping

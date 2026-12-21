@@ -38,8 +38,6 @@ func (x *System) stopActors() bool {
 // hold any grain activation, so writers timing out alone must not suppress lease revocation.
 func (x *System) drainAllActors() (businessDrained bool, allDrained bool) {
 	x.Logger().Info("stop all actors begin")
-	// Unblock any in-flight cluster registration backoff waiting for shutdown.
-	x.lifecycle.markStopping()
 	// Refuse on-demand activation from here on: grpc still listens (stopped only after this
 	// returns), so inbound envelopes would spawn actors nothing poisons.
 	x.registry.closeRegistration()

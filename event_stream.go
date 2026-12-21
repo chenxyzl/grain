@@ -36,10 +36,8 @@ type eventStream struct {
 	desiredRegistered map[string]bool     // event -> wantRegistered
 	pendingEventSync  map[string]struct{} // events not yet converged in etcd
 	syncNotify        chan struct{}       // cap 1, coalesced wakeup for sync worker
-	syncCtx           context.Context
-	syncCancel        context.CancelFunc
+	syncCancel        context.CancelFunc  // non-nil while sync worker is registered as running
 	syncDone          chan struct{}
-	syncStarted       bool
 	retryInterval     time.Duration
 }
 
@@ -330,16 +328,14 @@ func (x *eventStream) syncPendingOnce(ctx context.Context) bool {
 
 func (x *eventStream) startSyncWorker() {
 	x.syncMu.Lock()
-	if x.syncStarted {
+	if x.syncCancel != nil {
 		x.syncMu.Unlock()
 		return
 	}
 	if x.syncNotify == nil {
 		x.syncNotify = make(chan struct{}, 1)
 	}
-	x.syncStarted = true
 	ctx, cancel := context.WithCancel(context.Background())
-	x.syncCtx = ctx
 	x.syncCancel = cancel
 	done := make(chan struct{})
 	x.syncDone = done
@@ -396,7 +392,6 @@ func (x *eventStream) stopSyncWorker() {
 	done := x.syncDone
 	x.syncCancel = nil
 	x.syncDone = nil
-	x.syncStarted = false
 	x.syncMu.Unlock()
 	if cancel != nil {
 		cancel()

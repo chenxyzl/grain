@@ -21,10 +21,10 @@ type providerEtcd struct {
 
 	logger *slog.Logger
 
-	client     *clientv3.Client
-	leaseId    clientv3.LeaseID
-	cancelFunc context.CancelFunc
-	cancelLife context.CancelFunc
+	client          *clientv3.Client
+	leaseId         clientv3.LeaseID
+	cancelKeepAlive context.CancelFunc
+	cancelClient    context.CancelFunc
 
 	// stopping lets the background goroutines (keepAlive, the watches) tell a deliberate teardown
 	// from an etcd failure: a closed keepalive channel or a killed watch looks identical either way.
@@ -59,8 +59,8 @@ func (x *providerEtcd) start(startCtx context.Context, fail func(error), cluster
 	x.nodeMap = make(map[string]nodeState)
 	x.publishNodesLocked()
 	x.nodeChangeLocker.Unlock()
-	lifetime, cancelLife := context.WithCancel(context.Background())
-	detach := context.AfterFunc(startCtx, cancelLife)
+	lifetime, cancelClient := context.WithCancel(context.Background())
+	detach := context.AfterFunc(startCtx, cancelClient)
 	defer detach()
 	etcdClient, err := clientv3.New(clientv3.Config{
 		Context:     lifetime,
@@ -71,11 +71,11 @@ func (x *providerEtcd) start(startCtx context.Context, fail func(error), cluster
 		Password:    config.etcdPassword,
 	})
 	if err != nil {
-		cancelLife()
+		cancelClient()
 		return fmt.Errorf("create etcd client: %w", err)
 	}
 	x.client = etcdClient
-	x.cancelLife = cancelLife
+	x.cancelClient = cancelClient
 	// No failure below may leave the client, lease and keepalive running with this node's
 	// member key published: peers would route real traffic for up to the lease TTL to a node
 	// that never finished starting. Revoking the lease deletes the member key with it.
@@ -95,7 +95,7 @@ func (x *providerEtcd) start(startCtx context.Context, fail func(error), cluster
 	}
 	x.leaseId = leaseResp.ID
 	ctx, cancel := context.WithCancel(context.Background())
-	x.cancelFunc = cancel
+	x.cancelKeepAlive = cancel
 	keepAliveChan, err := etcdClient.KeepAlive(ctx, leaseResp.ID)
 	if err != nil {
 		return fmt.Errorf("start etcd lease keepalive: %w", err)
@@ -132,9 +132,9 @@ func (x *providerEtcd) start(startCtx context.Context, fail func(error), cluster
 // of its grain locks — which is correct once nothing is running here. revokeLease=false leaves the
 // lease to expire on its own, and that is what keeps a still-running activation's lock held.
 func (x *providerEtcd) releaseEtcd(revokeLease bool) {
-	if x.cancelFunc != nil {
-		x.cancelFunc()
-		x.cancelFunc = nil
+	if x.cancelKeepAlive != nil {
+		x.cancelKeepAlive()
+		x.cancelKeepAlive = nil
 	}
 	if x.client != nil && x.leaseId != 0 {
 		if revokeLease {
@@ -159,9 +159,12 @@ func (x *providerEtcd) releaseEtcd(revokeLease bool) {
 		if err := x.client.Close(); err != nil {
 			x.logger.Info("cluster provider etcd close client err", "err", err)
 		}
-		if x.cancelLife != nil {
-			x.cancelLife()
-		}
+	}
+	if x.cancelClient != nil {
+		x.cancelClient()
+		x.cancelClient = nil
+	}
+	if x.client != nil {
 		x.workers.Wait()
 	}
 }

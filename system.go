@@ -66,10 +66,10 @@ func NewSystem(clusterName string, opts ...Option) (*System, error) {
 }
 
 func newSystem(cfg *config) *System {
-	sys := &System{config: cfg, lifecycle: systemLifecycle{
-		stopping: make(chan struct{}),
-		done:     make(chan struct{}),
-	}}
+	sys := &System{
+		config:    cfg,
+		lifecycle: newSystemLifecycle(),
+	}
 	// left nil when unconfigured, so Logger() resolves the process default per call
 	if l := sys.config.logger; l != nil {
 		sys.logger.Store(l)

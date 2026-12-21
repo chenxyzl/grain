@@ -94,3 +94,8 @@
 - **`eventStream` 停机无法取消在途 etcd RPC**。为内部 `eventRegistry.registerEventStream`/`unregisterEventStream` 透传 `context.Context`，由 `providerEtcd.requestContextFrom` 绑定 `syncCtx`、etcd client 生命周期与单次 `etcdRequestTimeout`；`PreStop` 取消 `syncCtx` 时立即中止在途 Put/Delete，不再阻塞排空预算（停机期尚未发出的退订依赖节点租约撤销或自然过期清理）。
 - **`WithIdleTimeout` 活跃刷新顺序与时钟稳定性**。原实现先 `CAS(drainRunning -> drainIdle)` 再刷新 `lastActive` 且使用墙上时钟，可能在刚结束消息处理时被旧 timer 误判空闲。现在改用基于实例单调基线 `idleEpoch` 的单调时钟，并在 `CAS(drainRunning -> drainIdle)` 与归还 `unfinishedCalls` 之前刷新 `lastActive`；明确文档说明钝化遵循并发 `Poison` 语义且会取消未触发的实例级定时器。
 - **公告地址端口校验、成员注册 revision 传递与已关闭写流静默丢弃**。`WithGRPCAdvertiseAddr` 与 `RpcService.resolveAdvertiseAddr` 校验端口为十进制 `uint16`（`0..65535`，非 0 端口规范化去除前导零）；`providerEtcd.register` 重试加载成员快照后返回最新 `rev` 供 `watchMembers` 续接；`recvEnvelope` 停机拒收分支对真实写流使用 `enqueue` 避免已关闭写流触发二次死信；`pendingShard` 与 `ConcurrentMapShared` 改为编译期计算填充长度，兼容 32/64 位平台。
+
+## 2026-12-21 — 生命周期状态机统一与同步清理
+
+- **`systemLifecycle` 阶段与里程碑通道统一**。此前 `systemPhase` 与 `stopping`/`stoppingClosed`/`done` 通道分散同步，存在 `closeStoppingLocked`、`markStopping` 与 `closedChan` 等补丁状态，且 `drainAllActors` 会在不改 `phase` 的情况下单独关闭 `stopping`。现在统一由 `setPhaseLocked` 在首次进入停机态与进入 `systemStopped` 时自动关闭对应通道，收敛 `beginShutdown`/`finishStop`/`waitDone` 到 `*systemLifecycle`，在 `finishStop` 写入 `stopErr` 前增加终态幂等守卫，将仅测试使用的 `setPhase` 移入 `system_life_test.go`，并保持 `isStopping()` 的显式 `switch` 判断。直接调用内部 `drainAllActors`/`stopActors` 不再单独关闭 `stopping`（生产停机路径均在进入 `cleanup` 前通过阶段切换完成关闭），无需调用方迁移。
+- **`eventStream` 与 `providerEtcd` 生命周期字段清理**。删除 `eventStream` 未使用的 `syncCtx` 死字段与与 `syncCancel != nil` 等价的 `syncStarted` 布尔标记；将 `providerEtcd` 的 `cancelFunc`/`cancelLife` 重命名为 `cancelKeepAlive`/`cancelClient`，并在 `releaseEtcd` 中对称取消并置 `nil`（保留 `stopping` 以在撤销租约窗口区分主动停机与租约丢失）。
