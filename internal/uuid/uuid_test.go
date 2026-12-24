@@ -6,7 +6,7 @@ import (
 )
 
 func TestGenerate(t *testing.T) {
-	ids, err := NewUUID(500)
+	ids, err := NewUUID(200)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -18,8 +18,8 @@ func TestGenerate(t *testing.T) {
 	v2 := ParseNode(v)
 	v3 := ParseStep(v)
 	v4 := ParseTime(v)
-	if v2 != 500 {
-		t.Fatalf("ParseNode = %d, want 500", v2)
+	if v2 != 200 {
+		t.Fatalf("ParseNode = %d, want 200", v2)
 	}
 	if v3 != 0 {
 		t.Fatalf("ParseStep = %d, want 0", v3)
@@ -32,15 +32,15 @@ func TestGenerate(t *testing.T) {
 		t.Fatalf("round-trip = %d, want %d", v5, v)
 	}
 
-	// Verify max node id (511) and max timestamp/step still keep bit 63 == 0.
+	// Verify max node id (255) and max timestamp/step still keep bit 63 == 0.
 	maxNode, err := NewUUID(MaxNodeMax())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if MaxNodeMax() != 511 {
-		t.Fatalf("MaxNodeMax = %d, want 511", MaxNodeMax())
+	if MaxNodeMax() != 255 {
+		t.Fatalf("MaxNodeMax = %d, want 255", MaxNodeMax())
 	}
-	if id := maxNode.Generate(); id > math.MaxInt64 || ParseNode(id) != 511 {
+	if id := maxNode.Generate(); id > math.MaxInt64 || ParseNode(id) != 255 {
 		t.Fatalf("max-node id=%d node=%d out of signed 63-bit range", id, ParseNode(id))
 	}
 	if askID := maxNode.AskStartID(); askID > math.MaxInt64 {

@@ -72,8 +72,8 @@ func TestStepExhaustionKeepsIdsUniqueAndOrdered(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// well past one millisecond of step space (stepMax+1 = 4096), so the wrap path repeats
-	const n = 4096*3 + 17
+	// well past one millisecond of step space (stepMax+1 = 8192), so the wrap path repeats
+	n := int(stepMax+1)*3 + 17
 	seen := make(map[uint64]struct{}, n)
 	var prev uint64
 	for i := range n {

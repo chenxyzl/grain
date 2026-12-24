@@ -151,3 +151,8 @@
 ### 首次远程 Ask 解码快速回错与 `Context` 契约收敛（2026-12-24）
 - **首次跨节点 Ask 解码失败可能等到超时**。`recvEnvelope` 在消息类型未注册或 `proto.Unmarshal` 失败时原先一律调用 `bestEffortRejectRemoteAsk`（仅复用已有反向写流），若目标节点此前从未向请求方发过消息则错误回复被丢弃，请求方只能等到 `ErrAskTimeout`。现在统一收敛至 `handleDecodeFailure`：本地回复端点（`target.isAsk()`）直接唤醒本地等待者；正常运行且发送方属于当前集群已知成员时复用 `replyFailure` 按需建立反向写流立即回错；停机期或非集群成员地址仍沿用 `bestEffortRejectRemoteAsk`，避免停机建流、二次死信或陌生地址污染路由表。新增基于真实 gRPC 传输的双节点回归测试覆盖首次通信、已有返程流、响应解码失败、非成员地址与停机场景。
 - **`Context` 并发语义说明收敛与测试去抖**。在 `context.go`、`iactor.go`、`README.md`、`README_ZH.md`、`docs/reentrancy.md` 中明确：`Context` 可按值跨协程延迟回复，但 `Message()` 仍共享底层 `proto.Message`（并发修改前需 `proto.Clone`）、异步协程不得无同步访问 Actor 状态或调用 `BaseActor.Ask`/`AskContext`，以及本地 Ask 的 `Sender()` 每次可能构造新 `*ActorRef`（逻辑比较用 `ID()`）；消除 `TestContextValueSurvivesAfterReceive` 对 `time.Sleep` 的依赖改为确定性 channel 握手。无破坏性 API 变更，调用方无需迁移。
+
+## 2026-12-25 — v1.4.1：8 位节点 63 位 UUID 吞吐翻倍与核心模块中文注释
+
+- **UUID 位布局调整为 8 位节点 + 13 位序列号**。将 `internal/uuid` 由 `1 符号位 | 42 时间戳 | 9 节点 (0..511) | 12 序列号 (4096/ms)` 调整为 `1 符号位 | 42 时间戳 | 8 节点 (0..255，集群可用 1..255) | 13 序列号 (8192/ms)`，`AskStartID()` 为 `node << 55`，继续保持全值域 `<= math.MaxInt64` 且单节点每毫秒发号吞吐翻倍。从 `v1.4.0` 升级时 `timeShift` 保持 21 不变、`nodeShift` 由 12 变为 13，单集群节点上限调整为 255。
+- **核心运行时中文注释补齐**。为 21 个核心生产文件的并发不变式、状态机与架构边界补充中文注释（经 `go/scanner` 词法级比对确认 0 逻辑差异）。

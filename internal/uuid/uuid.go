@@ -9,7 +9,7 @@ import (
 
 /*
 +----------------------------------------------------------------------+
-| 1 Bit Sign (0) | 42 Bit Timestamp | 9 Bit NodeID | 12 Bit Sequence   |
+| 1 Bit Sign (0) | 42 Bit Timestamp | 8 Bit NodeID | 13 Bit Sequence   |
 +----------------------------------------------------------------------+
 Always fits in a non-negative signed 64-bit integer (<= math.MaxInt64) for
 compatibility with MongoDB, GDScript, Java, SQL BIGINT, and int64 schemas.
@@ -18,13 +18,13 @@ compatibility with MongoDB, GDScript, Java, SQL BIGINT, and int64 schemas.
 const (
 	totalBits uint8  = 63                  // 有效位数（最高位保留为 0 符号位）
 	timeBits  uint8  = 42                  // 时间戳位数（139.4 年）
-	nodeBits  uint8  = 9                   // 节点 ID 位数（0..511，集群可用 1..511）
-	stepBits  uint8  = 12                  // 序列号位数（每毫秒 4096）
+	nodeBits  uint8  = 8                   // 节点 ID 位数（0..255，集群可用 1..255）
+	stepBits  uint8  = 13                  // 序列号位数（每毫秒 8192）
 	timeMax   uint64 = (1 << timeBits) - 1 // 时间戳最大值，确保最高符号位恒为 0
-	nodeMax   uint64 = (1 << nodeBits) - 1 // 节点 ID 最大值（511）
-	stepMax   uint64 = (1 << stepBits) - 1 // 序列号最大值（4095）
+	nodeMax   uint64 = (1 << nodeBits) - 1 // 节点 ID 最大值（255）
+	stepMax   uint64 = (1 << stepBits) - 1 // 序列号最大值（8191）
 	timeShift        = nodeBits + stepBits // 时间戳向左的偏移量（21）
-	nodeShift        = stepBits            // 节点 ID 向左的偏移量（12）
+	nodeShift        = stepBits            // 节点 ID 向左的偏移量（13）
 
 	// epoch 是 id 时间戳字段的起点: id 编码的是 (当前毫秒 - epoch)。
 	// 1735689600000 = 2025-01-01T00:00:00Z (真 UTC); 42 位毫秒 = 139.4 年, 2164-05 用尽。
