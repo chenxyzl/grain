@@ -15,21 +15,44 @@ const (
 	callStop
 )
 
-// execution is private to one drainer goroutine. It reuses its invocation scope
-// while draining normally; after the first Ask it finishes only its current call.
-// The execution gate publishes this scope only while this drainer holds permission.
+func (k callKind) String() string {
+	switch k {
+	case callStart:
+		return "start"
+	case callReceive:
+		return "receive"
+	case callStop:
+		return "stop"
+	default:
+		return fmt.Sprintf("callKind(%d)", k)
+	}
+}
+
+// execution is private to one drainer goroutine. After the first Ask it finishes
+// only its current call.
 type execution struct {
 	scheduler                 *mailboxScheduler
 	callKind                  callKind
 	drainOwnershipTransferred bool
-	goroutineID               uint64 // obtained once per drainer, reused when publishing ownership
+	holdingGate               bool
+	callAccounted             bool
+	goroutineID               uint64
 }
 
-func (call *execution) invoke(ctx Context) {
-	defer call.recoverInvokePanic(ctx)
+func (call *execution) reset(s *mailboxScheduler, goid uint64) {
+	call.scheduler = s
+	call.callKind = callReceive
+	call.drainOwnershipTransferred = false
+	call.holdingGate = false
+	call.callAccounted = false
+	call.goroutineID = goid
+}
+
+func (call *execution) invoke(entry mailboxEntry) {
 	p := call.scheduler.processor
-	if ctx.Target() == p.self() {
-		switch ctx.Message().(type) {
+	defer call.recoverInvokePanic(entry, p.system)
+	if entry.target == p.self() {
+		switch entry.message.(type) {
 		case *message.Initialize:
 			call.callKind = callStart
 			p.lifecycle.start(call)
@@ -40,40 +63,46 @@ func (call *execution) invoke(ctx Context) {
 		}
 	}
 	call.callKind = callReceive
-	p.receiver.Receive(ctx)
+	p.receiver.Receive(Context{mailboxEntry: entry, system: p.system})
 }
+
 func (call *execution) stop() {
 	defer call.recoverPanic()
 	call.scheduler.processor.lifecycle.stop(call)
 }
-func (call *execution) recoverInvokePanic(ctx Context) {
+
+func (call *execution) recoverInvokePanic(entry mailboxEntry, sys *System) {
 	if failure := recover(); failure != nil {
 		call.reportPanic(failure)
-		if call.callKind == callReceive && ctx != nil {
-			if sender := ctx.Sender(); sender != nil && sender.isAsk() {
-				ctx.ReplyError(fmt.Errorf("actor panic: %v", failure))
-			}
+		if call.callKind == callReceive && entry.isAsk() {
+			(Context{mailboxEntry: entry, system: sys}).ReplyError(fmt.Errorf("actor panic: %v", failure))
 		}
 	}
 }
+
 func (call *execution) recoverPanic() {
 	if failure := recover(); failure != nil {
 		call.reportPanic(failure)
 	}
 }
+
 func (call *execution) reportPanic(failure any) {
 	defer func() { _ = recover() }()
 	p := call.scheduler.processor
-	p.system.Logger().Error("actor call panic", "id", p.self(), "callKind", call.callKind, "err", failure, "stack", ghelper.StackTrace())
+	p.system.Logger().Error("actor call panic", "id", p.self(), "callKind", call.callKind.String(), "err", failure, "stack", ghelper.StackTrace())
 }
+
 func (call *execution) suspend() {
 	if !call.drainOwnershipTransferred {
 		call.drainOwnershipTransferred = true
 		// The successor inherits the existing drainRunning role; it does not CAS it.
 		go call.scheduler.drain()
 	}
+	call.holdingGate = false
 	call.scheduler.executionGate.leave()
 }
+
 func (call *execution) resume() {
 	call.scheduler.executionGate.enter(call)
+	call.holdingGate = true
 }

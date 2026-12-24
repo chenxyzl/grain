@@ -8,21 +8,32 @@ import (
 
 var (
 	ErrActorNotFound     = errors.New("grain: actor not found")
+	ErrActorStopped      = errors.New("grain: actor stopped")
 	ErrAskInvalidContext = errors.New("grain: ask requires the owning actor handler goroutine")
 	ErrAskNotRunning     = errors.New("grain: ask requires a running actor")
 	ErrAskTimeout        = errors.New("grain: ask reply timeout")
+	ErrForwardHopLimit   = errors.New("grain: forward hop limit exceeded")
+	ErrMailboxOverflow   = errors.New("grain: mailbox overflow")
+	ErrNilMessage        = errors.New("grain: message is nil")
+	ErrNilTarget         = errors.New("grain: target actor is nil")
+	ErrRemoteUnreachable = errors.New("grain: remote node unreachable")
 	ErrSystemStopping    = errors.New("grain: system is stopping")
 )
 
-// The wire protocol only preserves known framework identities and error text.
+// The wire protocol preserves known framework error identities alongside description text.
 var replyCodes = [...]struct {
 	cause error
 	code  message.Code
 }{
 	{ErrActorNotFound, message.CodeActorNotFound},
+	{ErrActorStopped, message.CodeActorStopped},
 	{ErrAskInvalidContext, message.CodeAskInvalidContext},
 	{ErrAskNotRunning, message.CodeAskNotRunning},
 	{ErrAskTimeout, message.CodeAskTimeout},
+	{ErrForwardHopLimit, message.CodeForwardHopLimit},
+	{ErrMailboxOverflow, message.CodeMailboxOverflow},
+	{ErrNilTarget, message.CodeNilTarget},
+	{ErrRemoteUnreachable, message.CodeRemoteUnreachable},
 	{ErrSystemStopping, message.CodeSystemStopping},
 }
 

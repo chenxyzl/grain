@@ -7,11 +7,8 @@ import (
 
 const (
 	// defaultMailboxInitSize is the starting mailbox capacity; the mailbox doubles on demand up
-	// to defaultMailboxMaxSize, so this is a floor, not a limit. Deliberately small: local Tell
-	// throughput is identical from 1 to 512 slots (the ring just grows, steady-state depth is
-	// 0-1), while 128 slots cost 2304 bytes eagerly zeroed per actor. Use WithMailboxSize to
-	// pre-reserve for a kind known to burst.
-	defaultMailboxInitSize = 8
+	// to defaultMailboxMaxSize and shrinks back with hysteresis when drained after a burst.
+	defaultMailboxInitSize = 4
 	// defaultMailboxMaxSize is the hard ceiling; once reached, further messages
 	// overflow to a dead letter instead of blocking the sender.
 	defaultMailboxMaxSize = 4096
@@ -19,23 +16,20 @@ const (
 	maxRegisterBackoff    = 30 * time.Second
 )
 
-type ActorOption func(*actorOptions)
+type ActorOption func(*actorOptions) error
 
 type actorOptions struct {
-	kindErr           error
-	idleTimeoutErr    error
-	invalidOption     bool
 	producer          Producer
 	mailboxInitSize   int
 	mailboxMaxSize    int
 	idleTimeout       time.Duration
 	kind              string
 	poisonFirstOnQuit bool
-	selfRef           ActorRef
+	selfRef           *ActorRef
 }
 
-// newOpts builds actorOptions with defaults and applies every option in order.
-func newOpts(p Producer, opts ...ActorOption) actorOptions {
+// newOpts builds actorOptions with defaults, applies every option in order, and validates.
+func newOpts(p Producer, opts ...ActorOption) (actorOptions, error) {
 	ret := actorOptions{
 		producer:          p,
 		mailboxInitSize:   defaultMailboxInitSize,
@@ -45,24 +39,19 @@ func newOpts(p Producer, opts ...ActorOption) actorOptions {
 	}
 	for _, opt := range opts {
 		if opt == nil {
-			ret.invalidOption = true
-			continue
+			return actorOptions{}, fmt.Errorf("grain: nil actor option")
 		}
-		opt(&ret)
+		if err := opt(&ret); err != nil {
+			return actorOptions{}, err
+		}
 	}
-	return ret
+	if err := ret.validate(); err != nil {
+		return actorOptions{}, err
+	}
+	return ret, nil
 }
 
 func (o actorOptions) validate() error {
-	if o.kindErr != nil {
-		return o.kindErr
-	}
-	if o.idleTimeoutErr != nil {
-		return o.idleTimeoutErr
-	}
-	if o.invalidOption {
-		return fmt.Errorf("grain: nil actor option")
-	}
 	if o.producer == nil {
 		return fmt.Errorf("grain: nil actor producer")
 	}

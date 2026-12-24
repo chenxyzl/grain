@@ -16,7 +16,9 @@ import (
 )
 
 func main() {
-	system, err := grain.NewSystem("pubsub_cluster", grain.WithLogger(grain.NewLogger("./test.log", slog.LevelInfo)),
+	logger, logCloser := grain.NewLogger("./test.log", slog.LevelInfo)
+	defer logCloser.Close()
+	system, err := grain.NewSystem("pubsub_cluster", grain.WithLogger(logger),
 		grain.WithVersion("0.0.1"), grain.WithEtcdEndpoints("127.0.0.1:2379"),
 		grain.WithAskTimeout(time.Second*100))
 	if err != nil {

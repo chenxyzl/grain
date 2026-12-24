@@ -18,11 +18,9 @@
 使用 Go 1.27 打开本地仓库。`go.work` 已关联根模块和示例模块。
 
 # 消息 API 速览
-- `ref.Tell(msg)` — 向 actor 单向发送(fire-and-forget,`ActorRef` 上的方法)。
-- `x.Self()` — 在 actor 内部取自己的 `ActorRef`。所有「引用」性质的操作都经由它:
-  `x.Self().Tell(m)`、`x.Self().ID()`。`BaseActor` 不再嵌入 `ActorRef`,所以用户
-  actor 本身不再「是」一个 `ActorRef`。
-- `ctx.Reply(msg)` — 在 `Receive` 内回复当前请求。
+- `ref.Tell(msg)` — 向 actor 单向发送（fire-and-forget，具体类型 `*ActorRef` 上的方法，nil 安全）。
+- `x.Self()` — 在 actor 内部取自己的 `*ActorRef`。所有「引用」性质的操作都经由它：`x.Self().Tell(m)`、`x.Self().ID()`。`BaseActor` 提供默认的空 `Started() error` 和 `PreStop()` 实现，无状态 actor 只需实现 `Receive(ctx Context)`。
+- `ctx.Reply(msg)` — 在 `Receive` 内回复当前请求。`grain.Context` 是值类型：同步处理在栈上零分配，可按值保存或传入子协程做延迟/异步 `Reply`/`ReplyError`/`Forward`。注意 `ctx.Message()` 仍共享原 protobuf 对象（并发修改前请 `proto.Clone`），且异步协程不得无同步访问 Actor 状态或调用可重入的 `BaseActor.Ask`/`AskContext`。本地 Ask 的 `ctx.Sender()` 每次调用可能构造新的 `*ActorRef`，比较逻辑身份请用 `ID()`，多次使用请存局部变量。
 - `x.Ask[T](target, msg)` / `x.AskContext[T](ctx, target, msg)` — **可重入**的阻塞式请求/应答,在 `Receive` 内使用
   (`BaseActor` 上的方法)。等待期间 actor 让出执行权,以便处理其它消息(包括回环
   给自己的应答),拿到回复后再恢复——不死锁,且仍单线程。返回
@@ -31,7 +29,7 @@
   使用的阻塞式请求/应答。**不可重入**——不要在 actor 的 `Receive`/`Started` 里调。
   返回 `(T, error)`。若 `ctx` 自带 deadline 则优先遵循并在超时时返回 `context.DeadlineExceeded`；无 deadline 时使用 `WithAskTimeout` 并在超时时返回 `grain.ErrAskTimeout`。
 
-用 `errors.Is(err, grain.ErrActorNotFound)`、`grain.ErrAskTimeout` 或 `grain.ErrSystemStopping` 判断失败原因。业务处理失败时可以调用 `ctx.ReplyError(err)`。外部 Ask 的 context 取消后会释放等待中的请求，已投递的消息仍可能执行。
+用 `errors.Is` 匹配 `grain.ErrActorNotFound`、`grain.ErrActorStopped`、`grain.ErrAskTimeout`、`grain.ErrMailboxOverflow`、`grain.ErrRemoteUnreachable`、`grain.ErrForwardHopLimit`、`grain.ErrSystemStopping`、`grain.ErrNilTarget`、`grain.ErrNilMessage` 等哨兵错误。业务处理失败时可以调用 `ctx.ReplyError(err)`。外部 Ask 的 context 取消后会释放等待中的请求，已投递的消息仍可能执行。
 
 > ⚠️ **`x.Ask` 只允许在 actor「运行中」时调用** —— 即普通 handler 里。在 `Started()`
 > 或 `PreStop()` 里调用会什么都不发送、立即返回 `grain.ErrAskNotRunning` 错误。
@@ -44,7 +42,7 @@
 
 集群名必须非空且不能包含 `/`。`NewSystem` 校验参数并返回 `(*grain.System, error)`。每个实例只启动一次。`Start(ctx)` 的 context 只约束启动。应用自行监听进程信号，调用 `Shutdown(ctx)` 开始关闭。可以并发等待关闭，等待超时后清理仍会继续。`Done()` 在清理结束后关闭，内部故障也会触发关闭。再次调用 `Shutdown` 可获取最终错误。启动期间关闭会取消启动。排空超时时，业务处理函数可能在 `Done()` 关闭后继续执行。详见[模块与生命周期](docs/lifecycle.md)。
 
-`Spawn`、`SpawnNamed` 和 `ClusterRef` 都返回 `(grain.ActorRef, error)`。Actor 的邮箱容量必须满足 `1 <= initial <= max`。`WatchNodeExtData(ctx, key, handler)` 阻塞并在调用方协程串行回调，使用 `grain.NodePut` 和 `grain.NodeDelete` 区分写入空值和删除。可以取消 context 结束监听。
+`Spawn`、`SpawnNamed` 和 `ClusterRef` 都返回 `(*grain.ActorRef, error)`。Actor 的邮箱容量必须满足 `1 <= initial <= max`。`Started() error` 返回非 nil error 时优雅中止激活且跳过 `PreStop()`。`WatchNodeExtData(ctx, key, handler)` 阻塞并在调用方协程串行回调，使用 `grain.NodePut` 和 `grain.NodeDelete` 区分写入空值和删除。可以取消 context 结束监听。
 
 # 配置项
 传给 `NewSystem(clusterName, opts...)`。
@@ -70,9 +68,9 @@
 | `WithLogger(l)` | `slog.Default()`,在 `Start(ctx)` 时读取 | system、cluster provider 和所有 actor 的日志都由它派生。 |
 | `WithDeadLetter(h)` | WARN 日志 | 无法投递消息(mailbox 溢出、发给已停止的 actor)的处理器。跑在发送方 goroutine 上,必须快 |
 
-Actor 选项除 `WithMailboxSize`、`WithMailboxMaxSize`、`WithStopFirst`、`WithKindName` 外，还支持 `WithIdleTimeout(d)` 对长时间空闲的 Actor（尤其是集群 Grain）自动钝化回收（使用单调时钟，遵循并发 `Poison` 语义；钝化会取消当前实例未触发的 `BaseActor` 定时器，跨激活周期请用 `System.ScheduleOnce/ScheduleRepeated`）。运行时可通过 `System.Addr()`、`Members()`、`ActorCount()`、`PendingAskCount()` 与 `LookupNodeExtData(subKey)` 查询状态。
+Actor 选项除 `WithMailboxSize`、`WithMailboxMaxSize`、`WithStopFirst`、`WithKindName` 外，还支持 `WithIdleTimeout(d)` 对长时间空闲的 Actor（尤其是集群 Grain）自动钝化回收（使用单调时钟，遵循并发 `Poison` 语义；钝化会取消当前实例未触发的 `BaseActor` 定时器，跨激活周期请用 `System.ScheduleOnce/ScheduleRepeated`）。运行时可通过 `System.Addr()`、`System.NodeID()`、`Members()`、`ActorCount()`、`PendingAskCount()` 与 `LookupNodeExtData(ctx, subKey)` / `SetNodeExtData(ctx, subKey, val)` / `RemoveNodeExtData(ctx, subKey)` 查询和更新状态。
 
-使用 `grain.WithLogger(grain.NewLogger("./game.log", slog.LevelInfo))` 启用日志轮转，配置仅影响该 System。
+使用 `logger, logCloser := grain.NewLogger("./game.log", slog.LevelInfo)` 配合 `grain.WithLogger(logger)`（并在退出时 `defer logCloser.Close()`）启用日志轮转，配置仅影响该 System 且不泄漏文件句柄。
 
 本地 Actor 默认使用 `local`，可以通过 `WithKindName("player")` 指定业务 Kind。显式使用 `local`、`system`、`reply`、`write_stream` 会返回 `grain.ErrInvalidName`。集群 Kind 通过 `WithKind` 注册。
 
@@ -165,13 +163,13 @@ ctx.Reply(&testpb.HelloReplyA2B{Name: "HelloReplyA2B"})
 `System.Subscribe` 按 Actor ID 订阅，同名同地址的新实例会继承订阅。只希望当前实例接收事件时，在 `PreStop` 中调用 `System.Unsubscribe`。退订通过事件流异步处理。
 
 - 订阅事件  
-$system.Subscribe(ref ActorRef, message proto.Message)
+$system.Subscribe(ref *ActorRef, message proto.Message)
 - 发布本地事件  
 $system.PublishLocal(message proto.Message)
 - 发布集群全局事件  
 $system.PublishGlobal(message proto.Message)
 - 取消订阅  
-$system.Unsubscribe(ref ActorRef, message proto.Message)
+$system.Unsubscribe(ref *ActorRef, message proto.Message)
 
 ## examples/schedule
 

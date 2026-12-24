@@ -7,6 +7,7 @@ import (
 	"net"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"google.golang.org/grpc"
@@ -78,9 +79,9 @@ func WithEtcdLeaseTTL(d time.Duration) Option {
 // WithGRPCListenAddr sets the host:port the node's grpc server binds. Default ":0" —
 // every interface, kernel-assigned port — so two nodes on one host can both start. Returns an error on "".
 //
-// The address ADVERTISED to peers derives from it: a specific host as given, a wildcard or empty
-// one as the top inner IP (else 127.0.0.1), port 0 read back from the listener — so binding one
-// NIC pins what peers dial. Wrong behind NAT/port mapping; no separate advertise address yet.
+// When WithGRPCAdvertiseAddr is unset, the address advertised to peers derives from it:
+// a specific host as given, a wildcard or empty one as the top inner IP (else 127.0.0.1),
+// port 0 read back from the listener. Use WithGRPCAdvertiseAddr behind NAT/port mapping.
 func WithGRPCListenAddr(addr string) Option {
 	return func(config *config) error {
 		if addr == "" {
@@ -121,7 +122,7 @@ func WithKind(kindName string, producer Producer, opts ...ActorOption) Option {
 		if _, ok := config.kinds[kindName]; ok {
 			return errors.New("duplicate kind name " + kindName)
 		}
-		if err := newOpts(producer, opts...).validate(); err != nil {
+		if _, err := newOpts(producer, opts...); err != nil {
 			return err
 		}
 		config.kinds[kindName] = kindConfig{producer: producer, opts: opts}
@@ -166,6 +167,9 @@ func WithGRPCAdvertiseAddr(addr string) Option {
 		if host == "" || host == "0.0.0.0" || host == "::" {
 			return errors.New("grain: WithGRPCAdvertiseAddr requires an explicit non-wildcard host")
 		}
+		if strings.ContainsAny(host, invalidNameChars) {
+			return errors.New("grain: WithGRPCAdvertiseAddr host cannot contain '/' or '@'")
+		}
 		if port == "" {
 			return errors.New("grain: WithGRPCAdvertiseAddr requires a numeric port (0..65535)")
 		}
@@ -205,10 +209,10 @@ func WithEtcdAuth(username, password string) Option {
 }
 
 // WithWriteStreamMailboxMaxSize sets the maximum mailbox capacity for each outbound peer
-// write_stream actor (default 16384). Must be at least the default initial mailbox size (8).
+// write_stream actor (default 16384). Must be at least 8.
 func WithWriteStreamMailboxMaxSize(size int) Option {
 	return func(config *config) error {
-		if size < defaultMailboxInitSize {
+		if size < 8 {
 			return errors.New("grain: WithWriteStreamMailboxMaxSize must be >= 8")
 		}
 		config.writeStreamMailboxMaxSize = size

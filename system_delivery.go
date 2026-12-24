@@ -5,66 +5,82 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-func (x *System) tellWithSender(target ActorRef, msg proto.Message, sender ActorRef, msgSnId uint64) {
+const maxForwardHops uint32 = 4
+
+func (x *System) tell(target *ActorRef, msg proto.Message) {
+	// Ordinary Tell leaves msgSnId == 0 to avoid contending on the global askId cache line.
+	x.tellEnvelope(mailboxEntry{target: target, message: msg})
+}
+
+func (x *System) tellEnvelope(entry mailboxEntry) {
+	target := entry.target
 	if target == nil {
+		if entry.isAsk() {
+			x.replyFailure(entry, encodeReplyError(ErrNilTarget))
+		}
 		x.Logger().Error("target actor is nil")
+		return
+	}
+	if entry.message == nil {
+		x.Logger().Error("message is nil", "target", target)
 		return
 	}
 	if target.isDirect() {
 		if target.directAddress() == x.addr {
-			x.sendToLocal(target, msg, sender, msgSnId)
+			x.sendToLocal(entry)
 		} else {
-			x.sendToRemote(x.routing.resolve(x, target), target, msg, sender, msgSnId)
+			x.sendToRemote(x.routing.resolve(x, target), entry)
 		}
+		return
+	}
+	if !target.isCluster() {
+		x.failDelivery(entry, ErrActorNotFound)
 		return
 	}
 	// Fast path: cluster grain already registered locally.
 	if proc := x.registry.lookup(target.ID()); proc != nil {
-		if _, ok := msg.(*message.Poison); ok {
+		if _, ok := entry.message.(*message.Poison); ok {
 			proc.poison()
 			return
 		}
-		proc.send(newContext(proc.self(), sender, msg, msgSnId, x))
+		entry.target = proc.self()
+		proc.send(entry)
 		return
 	}
 	route := x.routing.resolve(x, target)
 	if route.address == "" {
-		// Fail a waiting Ask NOW rather than wait out askTimeout: "no node hosts this
-		// kind" is as decidable here as a missing actor or a dead mailbox.
-		if sender != nil && sender.isAsk() {
-			sender.Tell(message.WithErrCode(message.CodeActorNotFound, "actor kind is not hosted by any node in the cluster"))
+		if entry.isAsk() {
+			x.replyFailure(entry, message.WithErrCode(message.CodeActorNotFound, "actor kind is not hosted by any node in the cluster"))
 		}
 		x.Logger().Error("actor kind not in cluster",
-			"actor", target, "msgName", proto.MessageName(msg))
-		// no mailbox was involved, so Owner is nil
-		x.emitDeadLetter(DeadLetter{Target: target, Sender: sender, Message: msg,
-			MsgSnId: msgSnId, Reason: DeadLetterReasonNoOwner})
+			"actor", target, "msgName", proto.MessageName(entry.message))
+		x.emitDeadLetter(DeadLetter{
+			Target:  target,
+			Sender:  entry.senderRef(),
+			Message: entry.message,
+			MsgSnId: entry.msgSnId,
+			Reason:  DeadLetterReasonNoOwner,
+		})
 		return
 	}
 	if route.address == x.addr {
-		// this node owns the kind; sendToLocal activates on demand, after its poison check
-		x.sendToLocal(target, msg, sender, msgSnId)
+		x.sendToLocal(entry)
 		return
 	}
-	x.sendToRemote(route, target, msg, sender, msgSnId)
+	x.sendToRemote(route, entry)
 }
 
-func (x *System) tell(target ActorRef, msg proto.Message) {
-	x.tellWithSender(target, msg, nil, x.nextSnId())
-}
-
-func (x *System) sendToLocal(target ActorRef, msg proto.Message, sender ActorRef, msgSnId uint64) {
-	// reply target: delivered by snId via the pending table — a reply is a future, not an actor
+func (x *System) sendToLocal(entry mailboxEntry) {
+	target := entry.target
+	// reply target: delivered by snId via the pending table — a reply is a future, not an actor.
 	if target.isAsk() {
-		x.pending.deliverReply(target.askSnId(), msg)
+		x.pending.deliverReply(target.askSnId(), entry.message)
 		return
 	}
 	proc := x.registry.lookup(target.ID())
 	if proc == nil {
-		// Poison for a non-running actor is a no-op, and must be checked BEFORE the on-demand
-		// activation below: else stopping a dormant grain runs its full Started() then
-		// PreStop(), which for a grain that persists in PreStop overwrites its real state.
-		if _, ok := msg.(*message.Poison); ok {
+		// Poison for a non-running actor is a no-op, checked BEFORE on-demand activation.
+		if _, ok := entry.message.(*message.Poison); ok {
 			return
 		}
 		err := ErrActorNotFound
@@ -72,44 +88,53 @@ func (x *System) sendToLocal(target ActorRef, msg proto.Message, sender ActorRef
 			proc, err = x.activateClusterActor(target)
 		}
 		if err != nil {
-			x.failDelivery(target, sender, msg, msgSnId, err)
+			x.failDelivery(entry, err)
 			return
 		}
-	} else if _, ok := msg.(*message.Poison); ok {
-		// Remote Poison uses the same non-blocking control latch as local Poison so a full
-		// mailbox cannot drop a stop request. Ordering with prior Tell messages on the same
-		// gRPC stream is preserved because poison drains already-queued messages before PreStop.
+	} else if _, ok := entry.message.(*message.Poison); ok {
 		proc.poison()
 		return
 	}
-	proc.send(newContext(proc.self(), sender, msg, msgSnId, x))
+	entry.target = proc.self()
+	proc.send(entry)
 }
 
-func (x *System) sendToRemote(route resolvedRoute, target ActorRef, msg proto.Message, sender ActorRef, msgSnId uint64) {
+func (x *System) sendToRemote(route resolvedRoute, entry mailboxEntry) {
+	if entry.hops >= maxForwardHops {
+		x.Logger().Warn("remote forward hop limit exceeded",
+			"target", entry.target, "hops", entry.hops, "dest", route.address)
+		x.failDelivery(entry, ErrForwardHopLimit)
+		return
+	}
 	targetAddress, writeStreamActorRef := route.address, route.stream
-	//get, or spawn idempotently: senders race here and a duplicate-id panic kills the process
+	if writeStreamActorRef == nil {
+		x.failDelivery(entry, ErrRemoteUnreachable)
+		return
+	}
 	proc := x.registry.lookup(writeStreamActorRef.ID())
 	if proc == nil {
-		opts := newOpts(func() Actor {
+		opts, err := newOpts(func() Actor {
 			return newStreamWriterActor(targetAddress, x.config.dialOptions, x.config.callOptions)
 		}, withBuiltinKind(writeStreamActorRef.Kind()), WithStopFirst(false), WithMailboxMaxSize(x.config.writeStreamMailboxMaxSize))
+		if err != nil {
+			x.failDelivery(entry, err)
+			return
+		}
 		opts.selfRef = writeStreamActorRef
-		var err error
 		proc, err = getOrSpawnProcessor(x, opts)
 		if err != nil {
-			x.failDelivery(target, sender, msg, msgSnId, err)
+			x.failDelivery(entry, err)
 			return
 		}
 	}
-	proc.send(newContext(target, sender, msg, msgSnId, x))
+	proc.send(entry)
 }
 
-func (x *System) Poison(ref ActorRef) {
+func (x *System) Poison(ref *ActorRef) {
 	if ref == nil {
 		return
 	}
-	// local: the non-blocking control signal (never blocks on a full mailbox, safe under
-	// registry locks). remote: poison travels as an ordinary message.
+	// local: non-blocking control latch. remote: poison travels as an ordinary message.
 	if proc := x.registry.lookup(ref.ID()); proc != nil {
 		proc.poison()
 		return
@@ -117,16 +142,45 @@ func (x *System) Poison(ref ActorRef) {
 	x.tell(ref, msgPoison)
 }
 
-func (x *System) failDelivery(target, sender ActorRef, msg proto.Message, id uint64, err error) {
-	if sender != nil && sender.isAsk() {
-		sender.Tell(encodeReplyError(err))
+func (x *System) replyFailure(entry mailboxEntry, errMsg *message.ErrCode) {
+	if entry.replySys != nil {
+		entry.replySys.pending.deliverReply(entry.msgSnId, errMsg)
+		return
+	}
+	if entry.sender != nil && entry.sender.isAsk() {
+		if entry.sender.directAddress() == x.addr {
+			x.pending.deliverReply(entry.sender.askSnId(), errMsg)
+			return
+		}
+		// During shutdown never spawn new return streams or emit secondary dead letters.
+		if x.isStopping() {
+			x.bestEffortRejectRemoteAsk(entry.sender, entry.target, errMsg)
+			return
+		}
+		x.tellEnvelope(mailboxEntry{target: entry.sender, message: errMsg})
+	}
+}
+
+func (x *System) failDelivery(entry mailboxEntry, err error) {
+	if entry.isAsk() {
+		x.replyFailure(entry, encodeReplyError(err))
 	}
 	reason := err.Error()
 	switch err {
-	case ErrSystemStopping:
+	case ErrSystemStopping, ErrActorStopped:
 		reason = DeadLetterReasonStopped
 	case ErrActorNotFound:
 		reason = DeadLetterReasonNotFound
+	case ErrForwardHopLimit:
+		reason = DeadLetterReasonHopLimit
+	case ErrRemoteUnreachable:
+		reason = DeadLetterReasonUnreachable
 	}
-	x.emitDeadLetter(DeadLetter{Target: target, Sender: sender, Message: msg, MsgSnId: id, Reason: reason})
+	x.emitDeadLetter(DeadLetter{
+		Target:  entry.target,
+		Sender:  entry.senderRef(),
+		Message: entry.message,
+		MsgSnId: entry.msgSnId,
+		Reason:  reason,
+	})
 }

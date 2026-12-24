@@ -2,14 +2,17 @@ package uuid
 
 // ParseSortVal returns the id with its node bits removed.
 func ParseSortVal(id uint64) uint64 {
-	return ((id >> timeShift) << timeShift) | ((id << (totalBits - stepBits)) >> (totalBits - stepBits))
+	return ((id >> timeShift) << timeShift) | (id & stepMax)
 }
+
 func ParseTime(id uint64) uint64 {
-	return id >> timeShift
+	return (id >> timeShift) & timeMax
 }
+
 func ParseNode(id uint64) uint64 {
-	return (id << (totalBits - timeShift)) >> (totalBits - timeShift + stepBits)
+	return (id >> nodeShift) & nodeMax
 }
+
 func ParseStep(id uint64) uint64 {
-	return (id << (totalBits - stepBits)) >> (totalBits - stepBits)
+	return id & stepMax
 }

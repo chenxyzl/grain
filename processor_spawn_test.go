@@ -11,10 +11,13 @@ import (
 func TestProcessorSpawnPoliciesShareCreationReservation(t *testing.T) {
 	sys := newTestSystem(t)
 	var builds, starts atomic.Int32
-	opts := newOpts(func() Actor {
+	opts, err := newOpts(func() Actor {
 		builds.Add(1)
 		return &schedulerTestActor{onStart: func() { starts.Add(1) }}
 	}, withOptsDirectSelf("shared-spawn", sys.addr, sys))
+	if err != nil {
+		t.Fatal(err)
+	}
 	results := make(chan *processorMailBox, 64)
 	failures := make(chan error, 64)
 	start := make(chan struct{})
@@ -79,7 +82,10 @@ func TestProcessorCreationOfDifferentIDsRunsConcurrently(t *testing.T) {
 	t.Cleanup(unblock)
 	results := make(chan *processorMailBox, 2)
 	for _, id := range []string{"independent-a", "independent-b"} {
-		opts := newOpts(func() Actor { entered <- struct{}{}; <-release; return &schedulerTestActor{} }, withOptsDirectSelf(id, sys.addr, sys))
+		opts, err := newOpts(func() Actor { entered <- struct{}{}; <-release; return &schedulerTestActor{} }, withOptsDirectSelf(id, sys.addr, sys))
+		if err != nil {
+			t.Fatal(err)
+		}
 		go func() { proc, _ := getOrSpawnProcessor(sys, opts); results <- proc }()
 	}
 	receiveTestValue(t, entered)
@@ -94,12 +100,15 @@ func TestProcessorCreationFailureReleasesReservation(t *testing.T) {
 	for _, mode := range []string{"panic", "goexit"} {
 		t.Run(mode, func(t *testing.T) {
 			sys := newTestSystem(t)
-			opts := newOpts(func() Actor {
+			opts, err := newOpts(func() Actor {
 				if mode == "goexit" {
 					runtime.Goexit()
 				}
 				panic("producer failed")
 			}, withOptsDirectSelf("retry-creation", sys.addr, sys))
+			if err != nil {
+				t.Fatal(err)
+			}
 			done := make(chan struct{})
 			go func() { defer close(done); defer func() { _ = recover() }(); getOrSpawnProcessor(sys, opts) }()
 			receiveTestValue(t, done)
@@ -149,11 +158,14 @@ func TestOnDemandCreationCannotPublishAfterShutdown(t *testing.T) {
 	unblock := sync.OnceFunc(func() { close(release) })
 	defer unblock()
 	var starts atomic.Int32
-	opts := newOpts(func() Actor {
+	opts, err := newOpts(func() Actor {
 		close(entered)
 		<-release
 		return &schedulerTestActor{onStart: func() { starts.Add(1) }}
 	}, withOptsDirectSelf("late-on-demand", sys.addr, sys))
+	if err != nil {
+		t.Fatal(err)
+	}
 	result := make(chan *processorMailBox, 1)
 	go func() { proc, _ := getOrSpawnProcessor(sys, opts); result <- proc }()
 	receiveTestValue(t, entered)

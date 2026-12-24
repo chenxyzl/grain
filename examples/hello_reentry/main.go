@@ -14,7 +14,9 @@ import (
 
 func main() {
 	//warning: etcd url
-	system, err := grain.NewSystem("hello_reentry", grain.WithLogger(grain.NewLogger("./test.log", slog.LevelInfo)),
+	logger, logCloser := grain.NewLogger("./test.log", slog.LevelInfo)
+	defer logCloser.Close()
+	system, err := grain.NewSystem("hello_reentry", grain.WithLogger(logger),
 		grain.WithVersion("0.0.1"), grain.WithEtcdEndpoints("127.0.0.1:2379"))
 	if err != nil {
 		panic(err)

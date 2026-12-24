@@ -10,8 +10,8 @@ import (
 )
 
 var (
-	helloActorA grain.ActorRef
-	helloActorB grain.ActorRef
+	helloActorA *grain.ActorRef
+	helloActorB *grain.ActorRef
 )
 
 type HelloActorA struct{ grain.BaseActor }
@@ -20,8 +20,9 @@ type HelloActorA struct{ grain.BaseActor }
 // may run against half-initialized state), so the actor cannot answer requests there and Ask
 // refuses with grain.ErrAskNotRunning. See docs/reentrancy.md §九. The a->b->a cycle is
 // therefore kicked off from a normal handler below.
-func (x *HelloActorA) Started() {
+func (x *HelloActorA) Started() error {
 	x.Logger().Info("Started1")
+	return nil
 }
 func (x *HelloActorA) PreStop() { x.Logger().Info("PreStop1") }
 func (x *HelloActorA) Receive(context grain.Context) {
@@ -45,8 +46,8 @@ func (x *HelloActorA) Receive(context grain.Context) {
 
 type HelloActorB struct{ grain.BaseActor }
 
-func (x *HelloActorB) Started() { x.Logger().Info("Started2") }
-func (x *HelloActorB) PreStop() { x.Logger().Info("PreStop2") }
+func (x *HelloActorB) Started() error { x.Logger().Info("Started2"); return nil }
+func (x *HelloActorB) PreStop()       { x.Logger().Info("PreStop2") }
 func (x *HelloActorB) Receive(context grain.Context) {
 	switch msg := context.Message().(type) {
 	case *testpb.HelloAskA2B: //ask-reply

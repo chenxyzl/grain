@@ -71,19 +71,26 @@ var ErrInvalidInterval = errors.New("grain: schedule interval must be positive")
 // ScheduleOnce targets an address until delivery, cancellation or system shutdown.
 // Registration requires a running system.
 // The message is shared with the recipient. Do not mutate it after scheduling.
-func (s *System) ScheduleOnce(target ActorRef, delay time.Duration, msg proto.Message) (context.CancelFunc, error) {
+func (s *System) ScheduleOnce(target *ActorRef, delay time.Duration, msg proto.Message) (context.CancelFunc, error) {
 	return s.scheduleMessage(target, delay, 0, msg)
 }
 
 // ScheduleRepeated sends the same message on each tick. Keep it immutable.
 // Use BaseActor.ScheduleRepeated to bind the timer to one activation.
-func (s *System) ScheduleRepeated(target ActorRef, initial, interval time.Duration, msg proto.Message) (context.CancelFunc, error) {
+func (s *System) ScheduleRepeated(target *ActorRef, initial, interval time.Duration, msg proto.Message) (context.CancelFunc, error) {
 	if interval <= 0 {
 		return nil, ErrInvalidInterval
 	}
 	return s.scheduleMessage(target, initial, interval, msg)
 }
-func (s *System) scheduleMessage(target ActorRef, initial, interval time.Duration, msg proto.Message) (context.CancelFunc, error) {
+
+func (s *System) scheduleMessage(target *ActorRef, initial, interval time.Duration, msg proto.Message) (context.CancelFunc, error) {
+	if target == nil {
+		return nil, ErrNilTarget
+	}
+	if msg == nil {
+		return nil, ErrNilMessage
+	}
 	if err := s.admissionError(); err != nil {
 		return nil, err
 	}

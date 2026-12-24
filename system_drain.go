@@ -9,6 +9,8 @@ const (
 	lateBusiness drainPhase = "late business"
 	events       drainPhase = "events"
 	writers      drainPhase = "writers"
+
+	minInfraDrainGraceCap = 2 * time.Second
 )
 
 func phaseOf(v *processorMailBox) drainPhase {
@@ -32,11 +34,10 @@ func phaseOf(v *processorMailBox) drainPhase {
 // hold any grain activation, so writers timing out alone must not suppress lease revocation.
 func (x *System) drainAllActors() (businessDrained bool, allDrained bool) {
 	x.Logger().Info("stop all actors begin")
-	// Refuse on-demand activation from here on: grpc still listens (stopped only after this
-	// returns), so inbound envelopes would spawn actors nothing poisons.
+	// Refuse on-demand activation from here on: grpc still listens until cleanup stops it.
 	x.registry.closeRegistration()
 	x.timers.stop()
-	// wake Asks blocked on a reply so shutdown doesn't wait out askTimeout
+	// Wake Asks blocked on a reply so shutdown doesn't wait out askTimeout.
 	x.pending.wakePendingAsks()
 	groups := make(map[drainPhase][]*processorMailBox, 4)
 	x.registry.rangeIt(func(_ string, p *processorMailBox) {
@@ -44,7 +45,6 @@ func (x *System) drainAllActors() (businessDrained bool, allDrained bool) {
 		groups[group] = append(groups[group], p)
 	})
 	businessDrained = true
-	// Preserve the original two budgets. Late actors and infrastructure share one.
 	if !x.drainPhase(business, groups[business], time.Now().Add(x.config.shutdownTimeout)) {
 		businessDrained = false
 	}
@@ -52,8 +52,20 @@ func (x *System) drainAllActors() (businessDrained bool, allDrained bool) {
 	if !x.drainPhase(lateBusiness, groups[lateBusiness], deadline) {
 		businessDrained = false
 	}
-	eventsDrained := x.drainPhase(events, groups[events], deadline)
-	writersDrained := x.drainPhase(writers, groups[writers], deadline)
+	// Guarantee a minimal grace floor for events and writers even if lateBusiness
+	// consumed the shared deadline, so Unsubscribe and CloseSend aren't cut off at 0ms.
+	infraFloor := min(x.config.shutdownTimeout, minInfraDrainGraceCap)
+	eventsDeadline := deadline
+	if minEnd := time.Now().Add(infraFloor); eventsDeadline.Before(minEnd) {
+		eventsDeadline = minEnd
+	}
+	eventsDrained := x.drainPhase(events, groups[events], eventsDeadline)
+	writersDeadline := deadline
+	if minEnd := time.Now().Add(infraFloor); writersDeadline.Before(minEnd) {
+		writersDeadline = minEnd
+	}
+	writersDrained := x.drainPhase(writers, groups[writers], writersDeadline)
+
 	allDrained = businessDrained && eventsDrained && writersDrained
 	if allDrained {
 		x.Logger().Info("stop all actors success")
@@ -74,8 +86,6 @@ func (x *System) drainPhase(phase drainPhase, group []*processorMailBox, deadlin
 	if len(group) == 0 {
 		return true
 	}
-	// No registry locks while poisoning. A fast stop may already have
-	// unregistered by the time we install the waiter.
 	for _, p := range group {
 		p.poison()
 	}

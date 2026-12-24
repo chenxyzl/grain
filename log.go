@@ -11,19 +11,20 @@ import (
 
 // NewLogger builds the framework's standard logger — a rotating file (lumberjack) tee'd to
 // stdout, text format, source trimmed to the base filename — WITHOUT touching any global.
-// Pass the result to WithLogger to configure one system.
-func NewLogger(name string, level slog.Level) *slog.Logger {
+// Pass the returned *slog.Logger to WithLogger and close the returned io.Closer on shutdown
+// to flush and release the underlying log file descriptor.
+func NewLogger(name string, level slog.Level) (*slog.Logger, io.Closer) {
 	const maxSize = 100
 	r := &lumberjack.Logger{
 		Filename:   name,
 		LocalTime:  true,
-		MaxSize:    maxSize,              //M
-		MaxAge:     30,                   //Day
-		MaxBackups: 100 * 1024 / maxSize, //Max 100G = 100 * 1024 / maxSize
+		MaxSize:    maxSize,              // MB
+		MaxAge:     30,                   // Days
+		MaxBackups: 100 * 1024 / maxSize, // Max 100GB
 		Compress:   false,
 	}
 	ar := io.MultiWriter(r, os.Stdout)
-	return slog.New(slog.NewTextHandler(ar, &slog.HandlerOptions{
+	logger := slog.New(slog.NewTextHandler(ar, &slog.HandlerOptions{
 		AddSource: true,
 		Level:     level,
 		ReplaceAttr: func(groups []string, a slog.Attr) slog.Attr {
@@ -34,5 +35,7 @@ func NewLogger(name string, level slog.Level) *slog.Logger {
 				}
 			}
 			return a
-		}}))
+		},
+	}))
+	return logger, r
 }

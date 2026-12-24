@@ -27,7 +27,7 @@ func (l *actorLifecycleState) start(call *execution) {
 	p := call.scheduler.processor
 	l.lifecycleState = actorStarting
 	started := false
-	// Registration or Started can panic/Goexit; both must still clean up resources.
+	// Registration or Started can return error or panic/Goexit; all must clean up resources.
 	defer func() {
 		if !started {
 			l.stop(call)
@@ -39,10 +39,14 @@ func (l *actorLifecycleState) start(call *execution) {
 		return
 	}
 	l.clusterRegistrationOwned = acquired
-	p.receiver.Started()
+	if err := p.receiver.Started(); err != nil {
+		p.system.Logger().Error("actor Started failed, stop self", "id", p.self(), "err", err)
+		return
+	}
 	l.lifecycleState = actorStarted
 	started = true
 }
+
 func (l *actorLifecycleState) stop(call *execution) {
 	if l.lifecycleState == actorStopped || l.lifecycleState == actorStopping {
 		return
@@ -50,10 +54,11 @@ func (l *actorLifecycleState) stop(call *execution) {
 	p := call.scheduler.processor
 	runPreStop := l.lifecycleState == actorStarted
 	l.lifecycleState = actorStopping
-	call.callKind = callStop
-	// Failed startup can bypass poison. Unregister last: removal signals
-	// completion to shutdown and permits a replacement with the same ID.
+	// Failed startup can bypass poison. Close admission and latch stopRequested so late
+	// timers or redundant poison() calls observe stopped state. Unregister last: removal
+	// signals completion to shutdown and permits a replacement with the same ID.
 	p.closeAdmission()
+	l.stopRequested.Store(true)
 	defer func() {
 		l.lifecycleState = actorStopped
 		call.scheduler.drainStatus.Store(int32(drainStopped))
@@ -69,14 +74,15 @@ func (l *actorLifecycleState) stop(call *execution) {
 	// Reject queued requests while the activation still owns its registration.
 	defer func() {
 		for {
-			ctx, ok := p.mailbox.Pop()
+			entry, ok := p.mailbox.Pop()
 			if !ok {
 				break
 			}
-			p.toDeadLetter(ctx, DeadLetterReasonStopped)
+			p.toDeadLetter(entry, DeadLetterReasonStopped)
 		}
 	}()
 	if runPreStop {
+		call.callKind = callStop
 		p.receiver.PreStop()
 	}
 }

@@ -7,7 +7,7 @@ import (
 
 // Subscribe binds the event to an actor address. A replacement with the same
 // ID inherits it until Unsubscribe or system shutdown.
-func (x *System) Subscribe(ref ActorRef, msg proto.Message) {
+func (x *System) Subscribe(ref *ActorRef, msg proto.Message) {
 	if !x.running() || ref == nil || msg == nil {
 		return
 	}
@@ -19,7 +19,7 @@ func (x *System) Subscribe(ref ActorRef, msg proto.Message) {
 }
 
 // Unsubscribe also accepts cleanup from PreStop until the event mailbox closes.
-func (x *System) Unsubscribe(ref ActorRef, msg proto.Message) {
+func (x *System) Unsubscribe(ref *ActorRef, msg proto.Message) {
 	if !x.lifecycle.current().servicesAvailable() || ref == nil || msg == nil {
 		return
 	}
@@ -30,7 +30,7 @@ func (x *System) Unsubscribe(ref ActorRef, msg proto.Message) {
 	x.tell(x.eventStream, &message.Unsubscribe{ActorId: ref.ID(), EventName: eventName})
 }
 
-// PublishLocal publish local event
+// PublishLocal publishes a local event on this node.
 func (x *System) PublishLocal(msg proto.Message) {
 	if !x.running() || msg == nil {
 		return
@@ -38,7 +38,7 @@ func (x *System) PublishLocal(msg proto.Message) {
 	x.tell(x.eventStream, msg)
 }
 
-// PublishGlobal publish cluster global event
+// PublishGlobal publishes a cluster-wide event.
 func (x *System) PublishGlobal(msg proto.Message) {
 	if !x.running() || msg == nil {
 		return

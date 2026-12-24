@@ -18,10 +18,10 @@ func TestEtcdRequestsHaveDeadlines(t *testing.T) {
 		"register event":   func() error { return p.registerEventStream(t.Context(), "key", "value") },
 		"unregister event": func() error { return p.unregisterEventStream(t.Context(), "key") },
 		"event snapshot":   func() error { _, err := p.watchEventStream(t.Context(), "key", nil); return err },
-		"member snapshot":  func() error { _, err := p.loadMembers(); return err },
-		"get ext":          func() error { _, _, err := p.nodeExtData("key"); return err },
-		"put ext":          func() error { return p.setNodeExtData("key", "value") },
-		"delete ext":       func() error { return p.removeNodeExtData("key") },
+		"member snapshot":  func() error { _, err := p.loadMembers(t.Context()); return err },
+		"get ext":          func() error { _, _, err := p.nodeExtData(t.Context(), "key"); return err },
+		"put ext":          func() error { return p.setNodeExtData(t.Context(), "key", "value") },
+		"delete ext":       func() error { return p.removeNodeExtData(t.Context(), "key") },
 		"ext snapshot":     func() error { return p.watchNodeExtData(t.Context(), "key", nil) },
 	}
 	for name, call := range calls {

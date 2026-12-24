@@ -2,9 +2,9 @@ package grain
 
 import (
 	"fmt"
-	"runtime/debug"
 	"sync"
 
+	"github.com/chenxyzl/grain/internal/ghelper"
 	"github.com/chenxyzl/grain/internal/ringbuffer"
 )
 
@@ -15,6 +15,7 @@ type processorCreator struct {
 	mu     sync.Mutex
 	active map[string]*processorCreationSlot
 }
+
 type processorCreationSlot struct {
 	mu    sync.Mutex
 	users int // protected by processorCreator.mu, includes waiting callers
@@ -35,6 +36,7 @@ func (c *processorCreator) lock(id string) *processorCreationSlot {
 	slot.mu.Lock()
 	return slot
 }
+
 func (c *processorCreator) unlock(id string, slot *processorCreationSlot) {
 	slot.mu.Unlock()
 	c.mu.Lock()
@@ -95,20 +97,26 @@ func createProcessor(system *System, opts actorOptions, reuse bool) (*processorM
 func constructProcessor(system *System, opts actorOptions) (proc *processorMailBox, err error) {
 	defer func() {
 		if failure := recover(); failure != nil {
-			system.Logger().Error("actor construction failed", "actor", opts.selfRef.ID(), "panic", failure, "stack", string(debug.Stack()))
+			system.Logger().Error("actor construction failed", "actor", opts.selfRef.ID(), "panic", failure, "stack", ghelper.StackTrace())
 			err = fmt.Errorf("grain: activation failed for %s", opts.selfRef.ID())
 		}
 	}()
-	return buildProcessor(system, opts), nil
+	return buildProcessor(system, opts)
 }
 
 // Bind the actor and enqueue Initialize before publication, so an external send
 // cannot overtake startup even if it schedules the drainer before init is called.
-func buildProcessor(system *System, opts actorOptions) *processorMailBox {
-	proc := &processorMailBox{actorOptions: opts, system: system,
-		mailbox: ringbuffer.New[Context](int64(opts.mailboxInitSize), int64(opts.mailboxMaxSize))}
-	proc.receiver = opts.producer()
-	proc.receiver._init(proc.self())
+func buildProcessor(system *System, opts actorOptions) (*processorMailBox, error) {
+	receiver := opts.producer()
+	if receiver == nil {
+		return nil, fmt.Errorf("grain: producer returned nil actor for %s", opts.selfRef.ID())
+	}
+	proc := &processorMailBox{
+		actorOptions: opts,
+		system:       system,
+		mailbox:      ringbuffer.New[mailboxEntry](int64(opts.mailboxInitSize), int64(opts.mailboxMaxSize)),
+		receiver:     receiver,
+	}
 	proc.initializeScheduling()
-	return proc
+	return proc, nil
 }

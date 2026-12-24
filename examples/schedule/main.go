@@ -19,7 +19,7 @@ var (
 	testSystem = TestSystem{}
 	body       = "123456789_123456789_123456789_123456789_123456789_123456789_123456789_123456789_123456789_123456789_"
 	askTimeout = time.Second * 100
-	aRef       grain.ActorRef
+	aRef       *grain.ActorRef
 )
 
 type TestSystem struct {
@@ -35,25 +35,26 @@ type HelloGoActorA struct {
 	cancel4 context.CancelFunc
 }
 
-func (x *HelloGoActorA) Started() {
+func (x *HelloGoActorA) Started() error {
 	x.Logger().Info("Started")
 	var err error
 	x.cancel1, err = x.ScheduleOnce(time.Second, &testpb.Hello{Name: "once1 delay"})
 	if err != nil {
-		panic(err)
+		return err
 	}
 	x.cancel2, err = x.ScheduleOnce(time.Second*2, &testpb.Hello{Name: "once2 delay"})
 	if err != nil {
-		panic(err)
+		return err
 	}
 	x.cancel3, err = x.ScheduleRepeated(time.Second, time.Second, &testpb.Hello{Name: "repeated3 delay"})
 	if err != nil {
-		panic(err)
+		return err
 	}
 	x.cancel4, err = x.ScheduleRepeated(time.Second*2, time.Second, &testpb.Hello{Name: "repeated4 delay"})
 	if err != nil {
-		panic(err)
+		return err
 	}
+	return nil
 }
 
 func (x *HelloGoActorA) PreStop() {
@@ -95,7 +96,9 @@ func (x *HelloGoActorA) Receive(context grain.Context) {
 
 func main() {
 	var err error
-	testSystem.system, err = grain.NewSystem("schedule", grain.WithLogger(grain.NewLogger("./test.log", slog.LevelInfo)),
+	logger, logCloser := grain.NewLogger("./test.log", slog.LevelInfo)
+	defer logCloser.Close()
+	testSystem.system, err = grain.NewSystem("schedule", grain.WithLogger(logger),
 		grain.WithVersion("0.0.1"), grain.WithEtcdEndpoints("127.0.0.1:2379"),
 		grain.WithAskTimeout(askTimeout),
 		grain.WithKind("hello", func() grain.Actor { return &HelloGoActorA{} }))

@@ -26,10 +26,10 @@ type System struct {
 
 	// Publish the tagged logger as startup adds system and node attributes.
 	logger      atomic.Pointer[slog.Logger]
-	eventStream ActorRef
+	eventStream *ActorRef
 
-	// askId is atomically incremented per send while addr and logger are READ per send; one
-	// shared 64-byte line is false sharing (24.1 vs 14.2 ns/op, 16 cores). See system_test.go.
+	// askId is atomically incremented on Ask while addr and logger are READ per send;
+	// keep askId on its own 64-byte cache line to avoid false sharing.
 	_     [64]byte
 	askId uint64
 	_     [56]byte
@@ -69,7 +69,6 @@ func newSystem(cfg *config) *System {
 		config:    cfg,
 		lifecycle: newSystemLifecycle(),
 	}
-	// left nil when unconfigured, so Logger() resolves the process default per call
 	if l := sys.config.logger; l != nil {
 		sys.logger.Store(l)
 	}
@@ -78,6 +77,7 @@ func newSystem(cfg *config) *System {
 	sys.pending.init()
 	return sys
 }
+
 func (x *System) nextSnId() uint64 { return atomic.AddUint64(&x.askId, 1) }
 
 // NodeInfo is an immutable snapshot view of a cluster member.
@@ -88,9 +88,10 @@ type NodeInfo struct {
 	Kinds   []string
 }
 
-// Cluster node info and per-node ext data, forwarded to the provider, which stays internal.
+// NodeID returns this node's assigned cluster ID once started (including during Draining),
+// or 0 before Start or after Stop.
 func (x *System) NodeID() uint64 {
-	if !x.running() {
+	if !x.lifecycle.current().servicesAvailable() {
 		return 0
 	}
 	return x.config.state.NodeId
@@ -134,37 +135,48 @@ func (x *System) PendingAskCount() int {
 
 // LookupNodeExtData reads this node's ext data under subKey, distinguishing an absent key
 // (found == false) from an empty stored value (found == true, val == "").
-func (x *System) LookupNodeExtData(subKey string) (val string, found bool, err error) {
+func (x *System) LookupNodeExtData(ctx context.Context, subKey string) (val string, found bool, err error) {
+	if ctx == nil {
+		return "", false, errors.New("grain: nil context")
+	}
 	if err := x.admissionError(); err != nil {
 		return "", false, err
 	}
 	if err := validateNodeExtSubKey(subKey, false); err != nil {
 		return "", false, err
 	}
-	return x.clusterProvider.nodeExtData(subKey)
+	return x.clusterProvider.nodeExtData(ctx, subKey)
 }
 
-func (x *System) NodeExtData(subKey string) (string, error) {
-	val, _, err := x.LookupNodeExtData(subKey)
+func (x *System) NodeExtData(ctx context.Context, subKey string) (string, error) {
+	val, _, err := x.LookupNodeExtData(ctx, subKey)
 	return val, err
 }
-func (x *System) SetNodeExtData(subKey string, val string) error {
+
+func (x *System) SetNodeExtData(ctx context.Context, subKey string, val string) error {
+	if ctx == nil {
+		return errors.New("grain: nil context")
+	}
 	if err := x.admissionError(); err != nil {
 		return err
 	}
 	if err := validateNodeExtSubKey(subKey, false); err != nil {
 		return err
 	}
-	return x.clusterProvider.setNodeExtData(subKey, val)
+	return x.clusterProvider.setNodeExtData(ctx, subKey, val)
 }
-func (x *System) RemoveNodeExtData(subKey string) error {
+
+func (x *System) RemoveNodeExtData(ctx context.Context, subKey string) error {
+	if ctx == nil {
+		return errors.New("grain: nil context")
+	}
 	if err := x.admissionError(); err != nil {
 		return err
 	}
 	if err := validateNodeExtSubKey(subKey, false); err != nil {
 		return err
 	}
-	return x.clusterProvider.removeNodeExtData(subKey)
+	return x.clusterProvider.removeNodeExtData(ctx, subKey)
 }
 
 type NodeEventType uint8
@@ -211,33 +223,29 @@ func (x *System) Logger() *slog.Logger {
 var ErrNameExists = errors.New("grain: actor name already exists")
 
 // Spawn creates an actor under a generated unique name, returning any creation error.
-func (x *System) Spawn(p Producer, opts ...ActorOption) (ActorRef, error) {
-	// FormatUint, not Itoa(int(...)): the int conversion truncates on a 32-bit build.
+func (x *System) Spawn(p Producer, opts ...ActorOption) (*ActorRef, error) {
 	if err := x.admissionError(); err != nil {
 		return nil, err
 	}
 	return x.SpawnNamed(p, strconv.FormatUint(x.ids.Generate(), 10), opts...)
 }
 
-// SpawnNamed creates an actor under an explicit name, unique per node. Returns ErrNameExists
-// if it is taken: a respawn after a crash, or a race, is recoverable and must not kill the
-// process. Returns ErrSystemStopping once actor creation closes during shutdown.
-// Returns ErrInvalidName if the name contains an actor-id separator ('/' or '@').
-func (x *System) SpawnNamed(p Producer, name string, opts ...ActorOption) (ActorRef, error) {
+// SpawnNamed creates an actor under an explicit name, unique per node.
+func (x *System) SpawnNamed(p Producer, name string, opts ...ActorOption) (*ActorRef, error) {
 	if err := x.admissionError(); err != nil {
 		return nil, err
 	}
 	return x.spawnNamed(p, name, opts...)
 }
-func (x *System) spawnNamed(p Producer, name string, opts ...ActorOption) (ActorRef, error) {
+
+func (x *System) spawnNamed(p Producer, name string, opts ...ActorOption) (*ActorRef, error) {
 	if err := validateActorName(name); err != nil {
 		return nil, err
 	}
-	options := newOpts(p, opts...)
-	if err := options.validate(); err != nil {
+	options, err := newOpts(p, opts...)
+	if err != nil {
 		return nil, err
 	}
-
 	options.selfRef = newDirectActorRef(options.kind, name, x.addr, x)
 	proc, err := spawnNewProcessor(x, options)
 	if err != nil {
@@ -248,7 +256,7 @@ func (x *System) spawnNamed(p Producer, name string, opts ...ActorOption) (Actor
 
 // ClusterRef returns a reference to the cluster grain (kind, name), wherever the cluster
 // currently hosts it. It does not activate anything: the first message does.
-func (x *System) ClusterRef(kind, name string) (ActorRef, error) {
+func (x *System) ClusterRef(kind, name string) (*ActorRef, error) {
 	if err := validateKindName(kind); err != nil {
 		return nil, err
 	}

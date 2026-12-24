@@ -138,6 +138,6 @@ func (x *config) getMemberExtDataPath(subKey string, memberId ...uint64) string 
 func (x *config) getEventStreamWatchPath() string {
 	return "/" + x.clusterName + "/" + eventStreamWatchName + "/"
 }
-func (x *config) getActorRegisterName(ref ActorRef) string {
+func (x *config) getActorRegisterName(ref *ActorRef) string {
 	return "/" + x.clusterName + "/" + ref.ID()
 }

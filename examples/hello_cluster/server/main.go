@@ -13,7 +13,9 @@ import (
 )
 
 func main() {
-	system, err := grain.NewSystem("hello_cluster", grain.WithLogger(grain.NewLogger("./test.log", slog.LevelInfo)),
+	logger, logCloser := grain.NewLogger("./test.log", slog.LevelInfo)
+	defer logCloser.Close()
+	system, err := grain.NewSystem("hello_cluster", grain.WithLogger(logger),
 		grain.WithVersion("0.0.1"), grain.WithEtcdEndpoints("127.0.0.1:2379"),
 		grain.WithKind("player", func() grain.Actor { return &share_actor.HelloActor{} }))
 	if err != nil {

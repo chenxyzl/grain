@@ -12,7 +12,7 @@ type registry struct {
 	registrationMu sync.RWMutex
 	draining       *removalWait
 	closed         atomic.Bool
-	processes      safemap.ConcurrentMap[string, *processorMailBox]
+	processes      safemap.ConcurrentMap[*processorMailBox]
 }
 
 func newRegistry() *registry { return &registry{processes: safemap.NewStringC[*processorMailBox]()} }
@@ -67,17 +67,13 @@ func (r *registry) remove(id string, expected *processorMailBox) {
 	}
 }
 
-// rangeIt invokes fun once per registered process. It MUST snapshot first and call fun
-// outside the shard lock, so fun may re-enter the registry (lookup/register/remove/Poison): IterCb
-// holds a shard read lock, and RWMutex read locks are not reentrant once a writer is queued,
-// so a nested lookup on the same shard would wedge it. The snapshot may therefore hold an
-// already-stopped process — every operation callers do on it must be idempotent.
+// rangeIt invokes fun once per registered process outside shard locks.
 func (r *registry) rangeIt(fun func(key string, v *processorMailBox)) {
 	type entry struct {
 		key  string
 		proc *processorMailBox
 	}
-	var snapshot []entry
+	snapshot := make([]entry, 0, r.processes.Count())
 	r.processes.IterCb(func(key string, v *processorMailBox) {
 		snapshot = append(snapshot, entry{key, v})
 	})

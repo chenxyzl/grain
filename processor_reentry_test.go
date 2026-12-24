@@ -15,19 +15,18 @@ import (
 // mailbox can grow, like production, so a self-Ask never overflows for want of a single slot.
 func newTestProcessor(sys *System, r Actor, mailbox int) *processorMailBox {
 	self := newDirectActorRef("local", "t", "test", sys)
-	p := &processorMailBox{
-		system:   sys,
-		mailbox:  ringbuffer.New[Context](int64(mailbox), int64(mailbox)*1024),
-		receiver: r,
+	opts, err := newOpts(func() Actor { return r })
+	if err != nil {
+		panic(err)
 	}
-	p.actorOptions = newOpts(func() Actor { return r })
-	p.selfRef = self
-
-	p.receiver._init(self)
+	opts.selfRef = self
+	p := &processorMailBox{
+		actorOptions: opts,
+		system:       sys,
+		mailbox:      ringbuffer.New[mailboxEntry](int64(mailbox), int64(mailbox)*1024),
+		receiver:     r,
+	}
 	p.initializeScheduling()
-
-	// Lifecycle startup is scheduled before business messages.
-
 	sys.registry.processes.Set(self.ID(), p)
 	return p
 }
@@ -45,13 +44,14 @@ type reentryActor struct {
 	startedDone atomic.Bool // set true after Started() returns
 }
 
-func (a *reentryActor) Started() {
+func (a *reentryActor) Started() error {
 	if a.blockStart {
 		// Hold startup open; business handlers must not run yet.
 		a.blockedAt <- "started"
 		<-a.block
 	}
 	a.startedDone.Store(true)
+	return nil
 }
 func (a *reentryActor) PreStop() { a.stopped.Store(true) }
 
@@ -113,7 +113,7 @@ func TestReentrancyGeneral(t *testing.T) {
 	p := newTestProcessor(sys, act, 64)
 	p.init() // starts run loop; processes initialize -> Started
 
-	p.send(newContext(p.self(), nil, &message.Subscribe{EventName: "blocker"}, sys.nextSnId(), nil))
+	p.send(testEntry(p.self(), nil, &message.Subscribe{EventName: "blocker"}, sys.nextSnId()))
 	select {
 	case got := <-act.blockedAt:
 		if got != "blocker" {
@@ -124,7 +124,7 @@ func TestReentrancyGeneral(t *testing.T) {
 	}
 
 	// msg2 (unrelated) enqueued while msg1 is blocked; must be processed now.
-	p.send(newContext(p.self(), nil, &message.Unsubscribe{EventName: "other"}, sys.nextSnId(), nil))
+	p.send(testEntry(p.self(), nil, &message.Unsubscribe{EventName: "other"}, sys.nextSnId()))
 	got := drainProcessed(act.processed, 1, time.Second)
 	if len(got) != 1 || got[0] != "other" {
 		t.Fatalf("reentrant msg not processed during block, got=%v", got)
@@ -152,7 +152,7 @@ func TestReentrancyStopDrains(t *testing.T) {
 	p := newTestProcessor(sys, act, 64)
 	p.init()
 
-	p.send(newContext(p.self(), nil, &message.Subscribe{EventName: "blocker"}, sys.nextSnId(), nil))
+	p.send(testEntry(p.self(), nil, &message.Subscribe{EventName: "blocker"}, sys.nextSnId()))
 	<-act.blockedAt // handler is blocked, execution suspended, unfinishedCalls=1
 
 	p.poison() // request stop while a handler is in flight
@@ -186,7 +186,7 @@ func TestReentrancyNested(t *testing.T) {
 
 	const n = 5
 	for i := 0; i < n; i++ {
-		p.send(newContext(p.self(), nil, &message.Subscribe{EventName: "b"}, sys.nextSnId(), nil))
+		p.send(testEntry(p.self(), nil, &message.Subscribe{EventName: "b"}, sys.nextSnId()))
 	}
 	// all n handlers should reach the blocked (yielded) state
 	for i := 0; i < n; i++ {
@@ -205,7 +205,7 @@ func TestReentrancyNested(t *testing.T) {
 	}
 
 	// scheduler must still be alive and parked: a fresh normal message processes.
-	p.send(newContext(p.self(), nil, &message.Unsubscribe{EventName: "final"}, sys.nextSnId(), nil))
+	p.send(testEntry(p.self(), nil, &message.Unsubscribe{EventName: "final"}, sys.nextSnId()))
 	if got := drainProcessed(act.processed, 1, 2*time.Second); len(got) != 1 || got[0] != "final" {
 		t.Fatalf("scheduler not alive after nested reentry, got=%v", got)
 	}
@@ -225,7 +225,7 @@ func TestStartedBlockingAskHoldsBusinessMessages(t *testing.T) {
 	p.init()
 
 	<-act.blockedAt // "started"
-	p.send(newContext(p.self(), nil, &message.Unsubscribe{EventName: "early"}, sys.nextSnId(), nil))
+	p.send(testEntry(p.self(), nil, &message.Unsubscribe{EventName: "early"}, sys.nextSnId()))
 
 	// The business message must NOT be processed while Started is still blocked.
 	select {
@@ -260,11 +260,11 @@ func TestRemotePoisonWaitsInflight(t *testing.T) {
 	p := newTestProcessor(sys, act, 64)
 	p.init()
 
-	p.send(newContext(p.self(), nil, &message.Subscribe{EventName: "blocker"}, sys.nextSnId(), nil))
+	p.send(testEntry(p.self(), nil, &message.Subscribe{EventName: "blocker"}, sys.nextSnId()))
 	<-act.blockedAt
 
 	// Deliver Poison as a normal message (remote path) while the handler is blocked.
-	p.send(newContext(p.self(), nil, msgPoison, sys.nextSnId(), nil))
+	p.send(testEntry(p.self(), nil, msgPoison, sys.nextSnId()))
 
 	time.Sleep(100 * time.Millisecond)
 	if act.stopped.Load() {
@@ -292,8 +292,6 @@ type selfAskActor struct {
 	doneOnce   atomic.Bool
 }
 
-func (a *selfAskActor) Started() {}
-func (a *selfAskActor) PreStop() {}
 func (a *selfAskActor) Receive(ctx Context) {
 	switch m := ctx.Message().(type) {
 	case *message.Subscribe:
@@ -322,7 +320,7 @@ func TestSelfAskDoesNotDeadlock(t *testing.T) {
 	p := newTestProcessor(sys, act, 8) // small mailbox so it fills easily
 	p.init()
 
-	p.send(newContext(p.self(), nil, &message.Subscribe{EventName: "go"}, sys.nextSnId(), nil))
+	p.send(testEntry(p.self(), nil, &message.Subscribe{EventName: "go"}, sys.nextSnId()))
 
 	select {
 	case <-act.done:
@@ -338,13 +336,13 @@ func TestAskTimeoutAndLateReply(t *testing.T) {
 	sys.config = &config{askTimeout: 100 * time.Millisecond}
 
 	snId := sys.nextSnId()
-	ch := sys.registerAsk(snId)
+	w := sys.registerAsk(snId)
 	// no reply sent -> should time out
-	_, err := awaitReply[*message.Unsubscribe](context.Background(), ch, sys.config.askTimeout)
+	_, err := awaitReply[*message.Unsubscribe](context.Background(), w.ch, sys.config.askTimeout)
 	if err == nil {
 		t.Fatal("expected timeout ErrCode, got nil")
 	}
-	sys.pending.cancelAsk(snId) // caller cleans up (as Ask's defer does)
+	sys.pending.cancelAsk(snId, w) // caller cleans up (as Ask's defer does)
 
 	// late reply for a cancelled snId: Pop misses -> dropped, must not panic or block
 	sys.pending.deliverReply(snId, &message.Unsubscribe{EventName: "late"})
@@ -354,11 +352,12 @@ func TestAskTimeoutAndLateReply(t *testing.T) {
 func TestWakePendingAsks(t *testing.T) {
 	sys := newFakeSys()
 	snId := sys.nextSnId()
-	ch := sys.registerAsk(snId)
+	w := sys.registerAsk(snId)
+	defer sys.pending.cancelAsk(snId, w)
 
 	got := make(chan error, 1)
 	go func() {
-		_, err := awaitReply[*message.Unsubscribe](context.Background(), ch, 10*time.Second)
+		_, err := awaitReply[*message.Unsubscribe](context.Background(), w.ch, 10*time.Second)
 		got <- err
 	}()
 	time.Sleep(20 * time.Millisecond) // ensure the goroutine is blocked in select
@@ -380,21 +379,21 @@ func TestWakePendingAsks(t *testing.T) {
 func TestAskReplyDelivered(t *testing.T) {
 	sys := newFakeSys()
 	snId := sys.nextSnId()
-	ch := sys.registerAsk(snId)
+	w := sys.registerAsk(snId)
 
 	go func() {
 		time.Sleep(10 * time.Millisecond)
 		sys.pending.deliverReply(snId, &message.Unsubscribe{EventName: "ok"})
 	}()
 
-	v, err := awaitReply[*message.Unsubscribe](context.Background(), ch, 2*time.Second)
+	v, err := awaitReply[*message.Unsubscribe](context.Background(), w.ch, 2*time.Second)
 	if err != nil {
 		t.Fatalf("unexpected err: %v", err)
 	}
 	if v == nil || v.EventName != "ok" {
 		t.Fatalf("wrong reply: %+v", v)
 	}
-	sys.pending.cancelAsk(snId)
+	sys.pending.cancelAsk(snId, w)
 }
 
 // startedAskActor self-asks from Started() instead of from a normal handler.
@@ -404,9 +403,10 @@ type startedAskActor struct {
 	served atomic.Bool // set if the request ever reached the target
 }
 
-func (a *startedAskActor) Started() {
+func (a *startedAskActor) Started() error {
 	_, err := a.Ask[*message.Unsubscribe](a.Self(), &message.Subscribe{EventName: "req"})
 	a.out <- err
+	return nil
 }
 func (a *startedAskActor) PreStop() {}
 func (a *startedAskActor) Receive(ctx Context) {
@@ -456,7 +456,6 @@ type preStopAskActor struct {
 	preStops atomic.Int32
 }
 
-func (a *preStopAskActor) Started()            {}
 func (a *preStopAskActor) Receive(ctx Context) {}
 func (a *preStopAskActor) PreStop() {
 	if n := a.preStops.Add(1); n > 1 {
@@ -508,7 +507,6 @@ type blockedPreStopActor struct {
 	preStops atomic.Int32
 }
 
-func (a *blockedPreStopActor) Started()        {}
 func (a *blockedPreStopActor) Receive(Context) {}
 func (a *blockedPreStopActor) PreStop() {
 	a.preStops.Add(1)

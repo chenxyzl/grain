@@ -36,15 +36,16 @@ var (
 
 type TestSystem struct {
 	system *grain.System
-	actors []grain.ActorRef
+	actors []*grain.ActorRef
 }
 
 type HelloActor struct {
 	grain.BaseActor
 }
 
-func (x *HelloActor) Started() {
+func (x *HelloActor) Started() error {
 	x.Logger().Info("Started")
+	return nil
 }
 func (x *HelloActor) PreStop() {
 	x.Logger().Info("PreStop")

@@ -61,8 +61,6 @@ type collector struct {
 	got chan proto.Message
 }
 
-func (a *collector) Started() {}
-func (a *collector) PreStop() {}
 func (a *collector) Receive(ctx Context) {
 	if _, ok := ctx.Message().(*message.Subscribe); ok {
 		select {

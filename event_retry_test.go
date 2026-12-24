@@ -68,7 +68,14 @@ func TestEventRetryUsesCurrentSubscriptionState(t *testing.T) {
 	sys.logger.Store(discardLogger())
 	provider := &retryEventProvider{}
 	es := newEventStream(1, provider, sys.config.getEventStreamWatchPath(), t.Context())
-	proc := buildProcessor(sys, newOpts(func() Actor { return es }, withOptsDirectSelf("events", sys.addr, sys)))
+	opts, err := newOpts(func() Actor { return es }, withOptsDirectSelf("events", sys.addr, sys))
+	if err != nil {
+		t.Fatal(err)
+	}
+	proc, err := buildProcessor(sys, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
 	sys.registry.register(proc.self().ID(), proc)
 	// Run transitions synchronously without starting the background worker.
 	proc.scheduler.drainStatus.Store(int32(drainRunning))
@@ -76,9 +83,9 @@ func TestEventRetryUsesCurrentSubscriptionState(t *testing.T) {
 	subscriber := newDirectActorRef(defaultLocalKind, "subscriber", sys.addr, sys)
 	subscribe := &message.Subscribe{ActorId: subscriber.ID(), EventName: "event"}
 	unsubscribe := &message.Unsubscribe{ActorId: subscriber.ID(), EventName: "event"}
-	es.subscribe(nil, subscribe)
+	es.subscribe(subscribe)
 	es.syncPendingOnce(context.Background()) // Put fails, stays pending
-	es.unsubscribe(nil, unsubscribe)         // desired state becomes absent
+	es.unsubscribe(unsubscribe)              // desired state becomes absent
 	es.syncPendingOnce(context.Background()) // Delete fails, stays pending
 	es.syncPendingOnce(context.Background()) // Retry executes Delete and succeeds
 	if provider.has(es.getEventNamePath("event")) {
@@ -87,12 +94,12 @@ func TestEventRetryUsesCurrentSubscriptionState(t *testing.T) {
 	if es.pendingSyncCount() != 0 {
 		t.Fatal("successful retry retained pending state")
 	}
-	es.subscribe(nil, subscribe)
+	es.subscribe(subscribe)
 	es.syncPendingOnce(context.Background())
 	provider.failedDelete.Store(false)
-	es.unsubscribe(nil, unsubscribe)
+	es.unsubscribe(unsubscribe)
 	es.syncPendingOnce(context.Background()) // deletion fails
-	es.subscribe(nil, subscribe)             // desired state flips back to registered
+	es.subscribe(subscribe)                  // desired state flips back to registered
 	es.syncPendingOnce(context.Background()) // succeeds as Put
 	es.syncPendingOnce(context.Background()) // redundant pass is a no-op
 	if !provider.has(es.getEventNamePath("event")) {
@@ -196,7 +203,14 @@ func newSerialEventStream(t *testing.T, provider clusterProvider) (*System, *eve
 	sys := newTestSystem(t)
 	sys.logger.Store(discardLogger())
 	es := newEventStream(1, provider, sys.config.getEventStreamWatchPath(), t.Context())
-	proc := buildProcessor(sys, newOpts(func() Actor { return es }, withOptsDirectSelf("serial-events", sys.addr, sys)))
+	opts, err := newOpts(func() Actor { return es }, withOptsDirectSelf("serial-events", sys.addr, sys))
+	if err != nil {
+		t.Fatal(err)
+	}
+	proc, err := buildProcessor(sys, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
 	sys.registry.register(proc.self().ID(), proc)
 	// Run actor transitions synchronously.
 	proc.scheduler.drainStatus.Store(int32(drainRunning))
@@ -217,12 +231,12 @@ func TestUnsubscribeReplacesFailedRegistrationWithDeletion(t *testing.T) {
 			provider := &uncertainEventProvider{applyPut: tc.putCommitted, failDelete: tc.deleteFails}
 			sys, es := newSerialEventStream(t, provider)
 			id := newDirectActorRef(defaultLocalKind, "subscriber", sys.addr, sys).ID()
-			es.subscribe(nil, &message.Subscribe{ActorId: id, EventName: "event"})
+			es.subscribe(&message.Subscribe{ActorId: id, EventName: "event"})
 			es.syncPendingOnce(context.Background())
 			if es.pendingSyncCount() != 1 {
 				t.Fatal("failed registration was not tracked")
 			}
-			es.unsubscribe(nil, &message.Unsubscribe{ActorId: id, EventName: "event"})
+			es.unsubscribe(&message.Unsubscribe{ActorId: id, EventName: "event"})
 			if len(es.sub["event"]) != 0 {
 				t.Fatal("canceled subscriber retained")
 			}
@@ -257,10 +271,10 @@ func TestUnsubscribeKeepsRegistrationRetryForRemainingSubscriber(t *testing.T) {
 	sys, es := newSerialEventStream(t, provider)
 	first := newDirectActorRef(defaultLocalKind, "first", sys.addr, sys).ID()
 	second := newDirectActorRef(defaultLocalKind, "second", sys.addr, sys).ID()
-	es.subscribe(nil, &message.Subscribe{ActorId: first, EventName: "event"})
+	es.subscribe(&message.Subscribe{ActorId: first, EventName: "event"})
 	es.syncPendingOnce(context.Background())
-	es.subscribe(nil, &message.Subscribe{ActorId: second, EventName: "event"})
-	es.unsubscribe(nil, &message.Unsubscribe{ActorId: first, EventName: "event"})
+	es.subscribe(&message.Subscribe{ActorId: second, EventName: "event"})
+	es.unsubscribe(&message.Unsubscribe{ActorId: first, EventName: "event"})
 	if es.pendingSyncCount() != 1 {
 		t.Fatal("cancellation discarded retry needed by another subscriber")
 	}

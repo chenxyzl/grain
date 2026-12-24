@@ -13,12 +13,10 @@ var errFakeRegister = errors.New("fake: etcd said no")
 func newTestProcessorWithOpts(sys *System, r Actor, mailbox int, opts actorOptions) *processorMailBox {
 	p := &processorMailBox{
 		system:   sys,
-		mailbox:  ringbuffer.New[Context](int64(mailbox), int64(mailbox)*1024),
+		mailbox:  ringbuffer.New[mailboxEntry](int64(mailbox), int64(mailbox)*1024),
 		receiver: r,
 	}
 	p.actorOptions = opts
-
-	p.receiver._init(opts.selfRef)
 	p.initializeScheduling()
 
 	sys.registry.processes.Set(opts.selfRef.ID(), p)
@@ -26,9 +24,9 @@ func newTestProcessorWithOpts(sys *System, r Actor, mailbox int, opts actorOptio
 }
 
 func (x *processorMailBox) lifecycleIs(want actorLifecycle) bool {
-	// Observe under the permit without publishing test code as an actor execution.
-	<-x.scheduler.executionGate.executionPermit
-	defer func() { x.scheduler.executionGate.executionPermit <- struct{}{} }()
+	// Observe under the gate lock without publishing test code as an actor execution.
+	x.scheduler.executionGate.mu.Lock()
+	defer x.scheduler.executionGate.mu.Unlock()
 	return x.lifecycle.lifecycleState == want
 }
 
@@ -37,6 +35,7 @@ func nodeCfg(addr string) *config {
 	c := newConfig("c", "v", nil)
 	c.state.Address = addr
 	c.state.Kinds = []string{"player"}
+	c.kinds["player"] = kindConfig{producer: func() Actor { return &replier{} }}
 	return c
 }
 
@@ -114,12 +113,13 @@ func TestLoserCannotDeleteWinnersGrainLock(t *testing.T) {
 	}
 }
 
-// A failed registration must not unregister: `clusterRegistrationOwned` gates stop()'s unregister
-// the way actorStarted gates PreStop, so a transient etcd error cannot release a lock never held.
+// A definitely failed registration (lock held elsewhere) must not unregister:
+// `clusterRegistrationOwned` gates stop()'s unregister the way actorStarted gates PreStop.
+// (By contrast, an uncertain RPC error cleans up any possible orphan via lease-guarded removeTxn.)
 func TestFailedRegistrationSkipsUnregister(t *testing.T) {
 	var unregisterCalls atomic.Int32
 	prov := &callbackTxnProvider{
-		onSet: func(string, string) (bool, error) { return false, errFakeRegister },
+		onSet: func(string, string) (bool, error) { return false, nil },
 		onRemove: func(string, string) (bool, error) {
 			unregisterCalls.Add(1)
 			return true, nil
@@ -130,7 +130,10 @@ func TestFailedRegistrationSkipsUnregister(t *testing.T) {
 	sys.logger.Store(discardLogger())
 
 	ref := newClusterActorRef("player", "123", sys)
-	opts := newOpts(func() Actor { return &replier{} }, withOptsClusterSelf(ref))
+	opts, err := newOpts(func() Actor { return &replier{} }, withOptsClusterSelf(ref))
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	p := newTestProcessorWithOpts(sys, &replier{}, 8, opts)
 	p.init()
@@ -157,7 +160,10 @@ func TestSuccessfulRegistrationDoesUnregister(t *testing.T) {
 	sys := newClusterLockSystem("10.0.0.1:5000", prov)
 
 	ref := newClusterActorRef("player", "456", sys)
-	opts := newOpts(func() Actor { return &replier{} }, withOptsClusterSelf(ref))
+	opts, err := newOpts(func() Actor { return &replier{} }, withOptsClusterSelf(ref))
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	p := newTestProcessorWithOpts(sys, &replier{}, 8, opts)
 	p.init()

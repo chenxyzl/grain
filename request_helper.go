@@ -15,13 +15,13 @@ import (
 // recall a delivered message. If ctx carries a deadline it governs the wait;
 // otherwise the system's WithAskTimeout applies. Inside Receive use BaseActor.Ask
 // or BaseActor.AskContext to permit reentry.
-func Ask[T proto.Message](ctx context.Context, target ActorRef, req proto.Message) (T, error) {
+func Ask[T proto.Message](ctx context.Context, target *ActorRef, req proto.Message) (T, error) {
 	return askImpl[T](ctx, nil, target, req, nil)
 }
 
 // askImpl pairs suspension with restoration before returning or unwinding into
 // user defers. Pending cleanup precedes resume, which can wait for another handler.
-func askImpl[T proto.Message](ctx context.Context, asker ActorRef, target ActorRef, req proto.Message, call *execution) (T, error) {
+func askImpl[T proto.Message](ctx context.Context, asker *ActorRef, target *ActorRef, req proto.Message, call *execution) (T, error) {
 	var zero T
 	if ctx == nil {
 		return zero, errors.New("grain: nil context")
@@ -30,9 +30,12 @@ func askImpl[T proto.Message](ctx context.Context, asker ActorRef, target ActorR
 		return zero, err
 	}
 	if target == nil {
-		return zero, fmt.Errorf("ask target is nil, sender:%v", asker)
+		return zero, fmt.Errorf("%w: sender:%v", ErrNilTarget, asker)
 	}
-	// When an actor asks, register pending state and route from the ASKING system
+	if req == nil {
+		return zero, ErrNilMessage
+	}
+	// When an actor asks, register pending state and route from the asking system
 	// so its shutdown always wakes the suspended handler even for foreign ActorRefs.
 	var sys *System
 	if asker != nil {
@@ -45,22 +48,26 @@ func askImpl[T proto.Message](ctx context.Context, asker ActorRef, target ActorR
 		return zero, errors.New("grain: ask target has no owning system")
 	}
 	requestID := sys.nextSnId()
-	reply := sys.registerAsk(requestID)
-	if reply == nil {
+	waiter := sys.registerAsk(requestID)
+	if waiter == nil {
 		return zero, ErrSystemStopping
 	}
 	if call != nil {
 		call.suspend()
 		defer call.resume()
 	}
-	defer sys.pending.cancelAsk(requestID)
-	sys.tellWithSender(target, req, newReplyRef(requestID, sys.addr, sys), requestID)
-	return awaitReply[T](ctx, reply, sys.config.askTimeout)
+	defer sys.pending.cancelAsk(requestID, waiter)
+	sys.tellEnvelope(mailboxEntry{
+		target:   target,
+		replySys: sys,
+		msgSnId:  requestID,
+		message:  req,
+	})
+	return awaitReply[T](ctx, waiter.ch, sys.config.askTimeout)
 }
 
 // askTimerPool reuses per-Ask timeout timers, avoiding the ~3 allocations time.NewTimer costs
-// per Ask. A timer's lifetime is fully scoped to one awaitReply call (Reset on borrow, Stop +
-// return on release), so concurrent and nested/reentrant Asks each hold their own.
+// per Ask.
 var askTimerPool = sync.Pool{
 	New: func() any {
 		t := time.NewTimer(time.Hour)
@@ -78,7 +85,6 @@ func awaitReply[T proto.Message](ctx context.Context, ch chan proto.Message, tim
 		timer := askTimerPool.Get().(*time.Timer)
 		timer.Reset(timeout)
 		defer func() {
-			// Go 1.23+: Stop plus Reset-on-next-borrow cleans a fired-but-unread C, so no manual drain
 			timer.Stop()
 			askTimerPool.Put(timer)
 		}()
@@ -86,22 +92,16 @@ func awaitReply[T proto.Message](ctx context.Context, ch chan proto.Message, tim
 	}
 	select {
 	case resp := <-ch:
-		// The framework sentinels are matched BEFORE T on purpose: both are themselves
-		// proto.Messages, so a `case T` placed first would hand them back as successful replies
-		// whenever T is an interface (Ask[proto.Message]). Consequence: Ask[*message.ErrCode]
-		// reports an error rather than returning the ErrCode as a value.
+		// Match *message.ErrCode BEFORE T so Ask[proto.Message] reports errors rather than
+		// handing back framework ErrCode messages as successful values.
 		switch msg := resp.(type) {
-		case *message.Poison:
-			return null, errors.New("ask reply poisoned")
 		case *message.ErrCode:
 			if msg == nil {
-				return null, errors.New("nil error reply")
+				return null, errors.New("grain: nil error reply")
 			}
 			return null, decodeReplyError(msg)
 		case T:
 			return msg, nil
-		case error:
-			return null, errors.New(msg.Error())
 		default:
 			return null, fmt.Errorf("msg type err, need:%v, now:%v",
 				proto.MessageName(null), proto.MessageName(msg))

@@ -10,19 +10,28 @@ import (
 
 const pendingShardCount = 32
 
+type pendingWaiter struct {
+	ch chan proto.Message
+}
+
+var pendingWaiterPool = sync.Pool{
+	New: func() any {
+		return &pendingWaiter{ch: make(chan proto.Message, 1)}
+	},
+}
+
 type pendingShardBody struct {
 	mu      sync.Mutex
 	closed  bool
-	replies map[uint64]chan proto.Message
+	replies map[uint64]*pendingWaiter
 }
 
-// pendingShard spaces adjacent shards 64 bytes apart (on both 32-bit and 64-bit targets)
-// so neighboring shard mutexes never share a 64-byte cache line. Per-shard closed flags
-// eliminate the global RWMutex that previously contended across all cores on concurrent Asks,
+// pendingShard spaces adjacent shards 64 bytes apart so neighboring shard mutexes never
+// share a cache line. Per-shard closed flags avoid a global RWMutex on concurrent Asks
 // while preserving exact linearizability with wakePendingAsks.
 type pendingShard struct {
 	pendingShardBody
-	_ [64 - unsafe.Sizeof(pendingShardBody{})%64]byte
+	_ [(64 - unsafe.Sizeof(pendingShardBody{})%64) % 64]byte
 }
 
 type pendingRequests struct {
@@ -31,7 +40,7 @@ type pendingRequests struct {
 
 func (p *pendingRequests) init() {
 	for i := range p.shards {
-		p.shards[i].replies = make(map[uint64]chan proto.Message)
+		p.shards[i].replies = make(map[uint64]*pendingWaiter)
 	}
 }
 
@@ -39,10 +48,8 @@ func (p *pendingRequests) shard(snId uint64) *pendingShard {
 	return &p.shards[snId&(pendingShardCount-1)]
 }
 
-// registerAsk checks admission and inserts the waiter under one shard mutex.
-// Each Ask touches only its own shard; shutdown locks shards sequentially to
-// close registration and snapshot remaining waiters.
-func (x *System) registerAsk(snId uint64) chan proto.Message {
+// registerAsk checks admission and inserts a pooled waiter under one shard mutex.
+func (x *System) registerAsk(snId uint64) *pendingWaiter {
 	if x.isStopping() {
 		return nil
 	}
@@ -52,37 +59,48 @@ func (x *System) registerAsk(snId uint64) chan proto.Message {
 		s.mu.Unlock()
 		return nil
 	}
-	ch := make(chan proto.Message, 1)
-	s.replies[snId] = ch
+	w := pendingWaiterPool.Get().(*pendingWaiter)
+	select {
+	case <-w.ch:
+	default:
+	}
+	s.replies[snId] = w
 	s.mu.Unlock()
-	return ch
+	return w
 }
 
-// deliverReply routes a response directly to its waiter. Shutdown can already
-// have filled the cap-1 channel; a late/duplicate response must never block the
-// replying actor. Timed-out callers unregister before waiting to resume.
+// deliverReply routes a response directly to its waiter. The non-blocking send to the
+// cap-1 channel runs under s.mu so cancelAsk can safely recycle the waiter into the pool
+// with zero possibility of a concurrent late send touching a reused channel.
 func (p *pendingRequests) deliverReply(snId uint64, msg proto.Message) {
 	s := p.shard(snId)
 	s.mu.Lock()
-	ch, ok := s.replies[snId]
+	w, ok := s.replies[snId]
 	if ok {
+		delete(s.replies, snId)
+		select {
+		case w.ch <- msg:
+		default:
+		}
+	}
+	s.mu.Unlock()
+}
+
+// cancelAsk removes the pending entry (idempotent) and recycles w back to pendingWaiterPool.
+// Must only be called by the owning Ask after awaitReply has returned.
+func (p *pendingRequests) cancelAsk(snId uint64, w *pendingWaiter) {
+	s := p.shard(snId)
+	s.mu.Lock()
+	if cur, ok := s.replies[snId]; ok && cur == w {
 		delete(s.replies, snId)
 	}
 	s.mu.Unlock()
-	if ok {
-		select {
-		case ch <- msg:
-		default: // already carries a poison/reply nobody will read; the Ask is over
-		}
+	// After s.mu unlocks, no goroutine can observe w in s.replies or deliver to w.ch.
+	select {
+	case <-w.ch:
+	default:
 	}
-}
-
-// cancelAsk removes the pending entry (Ask finished or timed out). Idempotent.
-func (p *pendingRequests) cancelAsk(snId uint64) {
-	s := p.shard(snId)
-	s.mu.Lock()
-	delete(s.replies, snId)
-	s.mu.Unlock()
+	pendingWaiterPool.Put(w)
 }
 
 func (p *pendingRequests) count() int {
@@ -96,24 +114,21 @@ func (p *pendingRequests) count() int {
 	return total
 }
 
-// wakePendingAsks closes registration on every shard and collects all active waiters
-// before waking them outside all locks. A racing registerAsk on shard i either completes
-// before shard i is closed (and is collected) or observes s.closed == true and is refused.
+// wakePendingAsks closes registration on every shard and wakes all active waiters
+// with a non-blocking send under each shard's mutex (zero slice allocation).
 func (p *pendingRequests) wakePendingAsks() {
-	var replies []chan proto.Message
+	stoppingMsg := message.WithErrCode(message.CodeSystemStopping, "actor system is stopping")
 	for i := range p.shards {
 		s := &p.shards[i]
 		s.mu.Lock()
 		s.closed = true
-		for _, reply := range s.replies {
-			replies = append(replies, reply)
+		for snId, w := range s.replies {
+			select {
+			case w.ch <- stoppingMsg:
+			default:
+			}
+			delete(s.replies, snId)
 		}
 		s.mu.Unlock()
-	}
-	for _, reply := range replies {
-		select {
-		case reply <- message.WithErrCode(message.CodeSystemStopping, "actor system is stopping"):
-		default:
-		}
 	}
 }

@@ -26,24 +26,14 @@ type providerEtcd struct {
 	cancelKeepAlive context.CancelFunc
 	cancelClient    context.CancelFunc
 
-	// stopping lets the background goroutines (keepAlive, the watches) tell a deliberate teardown
-	// from an etcd failure: a closed keepalive channel or a killed watch looks identical either way.
+	// stopping lets background goroutines distinguish deliberate teardown from etcd failures.
 	stopping atomic.Bool
 
 	nodeChangeLocker sync.RWMutex
-	// localProviderVersion is bumped on every node-set change. Read lock-free via
-	// nodesVersion on the cluster-send hot path; written under nodeChangeLocker so it stays
-	// consistent with nodeMap.
-	localProviderVersion atomic.Int64
-	nodeMap              map[string]nodeState
-	// nodes is an IMMUTABLE snapshot of nodeMap plus the version it belongs to, rebuilt under
-	// nodeChangeLocker whenever nodeMap changes. nodeSnapshot hands it out as-is, so the read side is
-	// lock-free and allocation-free.
-	//
-	// This exists because it is not a cold path. ClusterRef returns a FRESH ref whose
-	// address cache is empty (and callers legitimately build one per message, keyed by player id),
-	// so before this snapshot every cluster send copied the whole node table: 1.6us and 2.7KB for
-	// a 10-node cluster, versus 207ns for an entire local send.
+	version          int64 // protected by nodeChangeLocker; published atomically inside nodes
+	nodeMap          map[uint64]nodeState
+	// nodes holds the immutable snapshot + version pair so readers never observe a version
+	// ahead of its corresponding node slice.
 	nodes atomic.Pointer[nodesSnapshot]
 }
 
@@ -52,13 +42,12 @@ func (x *providerEtcd) start(startCtx context.Context, fail func(error), cluster
 	x.fail = fail
 	x.clusterMemberChangedListener = clusterMemberChangedListener
 	x.config = config
-	// Under the lock and published before anything can read it: grpc is ALREADY serving when
-	// Start() calls us, so an inbound envelope's nodeSnapshot/nodesVersion races these writes.
 	x.nodeChangeLocker.Lock()
-	x.localProviderVersion.Store(1) // 0 is direct[local] actor
-	x.nodeMap = make(map[string]nodeState)
-	x.publishNodesLocked()
+	x.version = 0
+	x.nodeMap = make(map[uint64]nodeState)
+	x.publishNodesLocked() // publishes version 1 (0 reserved for uninitialized)
 	x.nodeChangeLocker.Unlock()
+
 	lifetime, cancelClient := context.WithCancel(context.Background())
 	detach := context.AfterFunc(startCtx, cancelClient)
 	defer detach()
@@ -76,18 +65,15 @@ func (x *providerEtcd) start(startCtx context.Context, fail func(error), cluster
 	}
 	x.client = etcdClient
 	x.cancelClient = cancelClient
-	// No failure below may leave the client, lease and keepalive running with this node's
-	// member key published: peers would route real traffic for up to the lease TTL to a node
-	// that never finished starting. Revoking the lease deletes the member key with it.
 	started := false
 	defer func() {
 		if !started {
-			// nothing of ours is running yet, so giving up the lease is unambiguously right
+			detach()
 			x.stopping.Store(true)
 			x.releaseEtcd(true)
 		}
 	}()
-	grantCtx, grantCancel := x.requestContext()
+	grantCtx, grantCancel := x.requestContextFrom(startCtx)
 	leaseResp, err := etcdClient.Grant(grantCtx, x.config.etcdLeaseTTLSecond)
 	grantCancel()
 	if err != nil {
@@ -100,17 +86,14 @@ func (x *providerEtcd) start(startCtx context.Context, fail func(error), cluster
 	if err != nil {
 		return fmt.Errorf("start etcd lease keepalive: %w", err)
 	}
-	// Load the member set FIRST, then register, then watch. grpc is already accepting when
-	// Start calls us, so any window where our member key is published while nodeMap is still
-	// empty resolves cluster envelopes to no owner and drops them.
-	rev, err := x.loadMembers()
-	if err != nil {
-		return err
-	}
-	// Keep the client alive for rollback once registration can publish a key.
-	// The registration transaction itself still observes startCtx.
+	// Detach startCtx -> cancelClient now that subsequent RPCs derive their own contexts from
+	// startCtx via requestContextFrom(startCtx); this ensures rollback Revoke runs before cancelClient.
 	if !detach() || startCtx.Err() != nil {
 		return startCtx.Err()
+	}
+	rev, err := x.loadMembers(startCtx)
+	if err != nil {
+		return err
 	}
 	rev, err = x.register(startCtx, addr, rev)
 	if err != nil {
@@ -125,12 +108,6 @@ func (x *providerEtcd) start(startCtx context.Context, fail func(error), cluster
 	return nil
 }
 
-// releaseEtcd undoes whatever start() acquired: the keepalive context, the lease and the client.
-// Called once, either on failed startup or at shutdown.
-//
-// revokeLease=true also removes every key bound to the lease — this node's member entry and all
-// of its grain locks — which is correct once nothing is running here. revokeLease=false leaves the
-// lease to expire on its own, and that is what keeps a still-running activation's lock held.
 func (x *providerEtcd) releaseEtcd(revokeLease bool) {
 	if x.cancelKeepAlive != nil {
 		x.cancelKeepAlive()
@@ -144,20 +121,10 @@ func (x *providerEtcd) releaseEtcd(revokeLease bool) {
 				x.logger.Info("cluster provider etcd revoke lease err", "err", err)
 			}
 		} else {
-			// Keepalive is already cancelled above, so the lease dies on its own after the TTL.
-			// Until then this node's grain locks stay held — which is the point: an activation
-			// that never stopped must not have its lock handed to a peer. The cost is that the
-			// member key lingers too, so peers keep routing here for up to the TTL.
 			x.logger.Warn("cluster provider etcd lease left to EXPIRE instead of revoked: "+
 				"actors did not drain, so their grain locks stay held; peers may keep routing "+
 				"to this node until the lease times out",
 				"leaseTTLSecond", x.config.etcdLeaseTTLSecond)
-		}
-
-	}
-	if x.client != nil {
-		if err := x.client.Close(); err != nil {
-			x.logger.Info("cluster provider etcd close client err", "err", err)
 		}
 	}
 	if x.cancelClient != nil {
@@ -165,20 +132,17 @@ func (x *providerEtcd) releaseEtcd(revokeLease bool) {
 		x.cancelClient = nil
 	}
 	if x.client != nil {
-		x.workers.Wait()
+		if err := x.client.Close(); err != nil {
+			x.logger.Info("cluster provider etcd close client err", "err", err)
+		}
 	}
+	x.workers.Wait()
 }
 
 func (x *providerEtcd) stop(revokeLease bool) {
-	// flag the deliberate teardown BEFORE tearing anything down, so the background goroutines do
-	// not mistake it for an etcd failure and stop the system again
 	x.stopping.Store(true)
 	x.releaseEtcd(revokeLease)
 	x.logger.Info("cluster provider etcd stopped", "leaseRevoked", revokeLease)
-}
-
-func (x *providerEtcd) requestContext() (context.Context, context.CancelFunc) {
-	return x.requestContextFrom(nil)
 }
 
 func (x *providerEtcd) requestContextFrom(parent context.Context) (context.Context, context.CancelFunc) {

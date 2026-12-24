@@ -23,9 +23,10 @@ type PlayerActor struct {
 	times int
 }
 
-func (p *PlayerActor) Started() {
+func (p *PlayerActor) Started() error {
 	p.System().Subscribe(p.Self(), &testpb.Hello{})
 	p.Logger().Info("Started")
+	return nil
 }
 
 func (p *PlayerActor) PreStop() {
@@ -47,7 +48,9 @@ func (p *PlayerActor) Receive(ctx grain.Context) {
 }
 
 func main() {
-	system, err := grain.NewSystem("pubsub_cluster", grain.WithLogger(grain.NewLogger("./test.log", slog.LevelInfo)),
+	logger, logCloser := grain.NewLogger("./test.log", slog.LevelInfo)
+	defer logCloser.Close()
+	system, err := grain.NewSystem("pubsub_cluster", grain.WithLogger(logger),
 		grain.WithVersion("0.0.1"), grain.WithEtcdEndpoints("127.0.0.1:2379"),
 		grain.WithAskTimeout(time.Second*100),
 		grain.WithKind("player", func() grain.Actor { return &PlayerActor{} }))

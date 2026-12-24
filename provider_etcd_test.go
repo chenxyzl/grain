@@ -1,17 +1,16 @@
 package grain
 
 import (
-	"strconv"
 	"testing"
 
 	"github.com/chenxyzl/grain/internal/uuid"
 )
 
-// newMemberProvider marks ids as taken, keyed the way parseWatch keys them (the id itself).
+// newMemberProvider marks ids as taken.
 func newMemberProvider(takenIds ...uint64) *providerEtcd {
-	p := &providerEtcd{nodeMap: map[string]nodeState{}}
+	p := &providerEtcd{nodeMap: map[uint64]nodeState{}}
 	for _, id := range takenIds {
-		p.nodeMap[strconv.FormatUint(id, 10)] = nodeState{NodeId: id}
+		p.nodeMap[id] = nodeState{NodeId: id}
 	}
 	return p
 }

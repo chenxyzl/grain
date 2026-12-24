@@ -18,8 +18,6 @@ import (
 
 type noopActor struct{ grain.BaseActor }
 
-func (*noopActor) Started()              {}
-func (*noopActor) PreStop()              {}
 func (*noopActor) Receive(grain.Context) {}
 
 func TestNewSystemValidation(t *testing.T) {
@@ -194,6 +192,7 @@ func TestPublicAPINilSafety(t *testing.T) {
 	}
 
 	// NewLogger must not panic if a log record includes a custom string attr named "source".
-	logger := grain.NewLogger(filepath.Join(t.TempDir(), "test.log"), slog.LevelInfo)
+	logger, closer := grain.NewLogger(filepath.Join(t.TempDir(), "test.log"), slog.LevelInfo)
+	defer closer.Close()
 	logger.Info("custom source attr", slog.String("source", "user-defined"))
 }

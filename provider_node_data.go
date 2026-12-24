@@ -24,8 +24,8 @@ func validateNodeExtSubKey(subKey string, allowEmpty bool) error {
 	return nil
 }
 
-func (x *providerEtcd) nodeExtData(subKey string) (string, bool, error) {
-	ctx, cancel := x.requestContext()
+func (x *providerEtcd) nodeExtData(parent context.Context, subKey string) (string, bool, error) {
+	ctx, cancel := x.requestContextFrom(parent)
 	defer cancel()
 	key := x.config.getMemberExtDataPath(subKey, x.config.state.NodeId)
 	rsp, err := x.client.Get(ctx, key)
@@ -38,17 +38,16 @@ func (x *providerEtcd) nodeExtData(subKey string) (string, bool, error) {
 	return "", false, nil
 }
 
-// SetNodeExtData writes node ext data bound to this node's lease, so it dies with the node.
-func (x *providerEtcd) setNodeExtData(subKey string, val string) error {
-	ctx, cancel := x.requestContext()
+func (x *providerEtcd) setNodeExtData(parent context.Context, subKey string, val string) error {
+	ctx, cancel := x.requestContextFrom(parent)
 	defer cancel()
 	key := x.config.getMemberExtDataPath(subKey, x.config.state.NodeId)
 	_, err := x.client.Put(ctx, key, val, clientv3.WithLease(x.leaseId))
 	return err
 }
 
-func (x *providerEtcd) removeNodeExtData(subKey string) error {
-	_, err := x.deleteOwned(x.config.getMemberExtDataPath(subKey, x.config.state.NodeId))
+func (x *providerEtcd) removeNodeExtData(parent context.Context, subKey string) error {
+	_, err := x.deleteOwnedContext(parent, x.config.getMemberExtDataPath(subKey, x.config.state.NodeId))
 	return err
 }
 
@@ -66,8 +65,6 @@ func (x *providerEtcd) parseNodeExtEvent(eventType NodeEventType, rawKey, value 
 	return ev
 }
 
-// WatchNodeExtData delivers the snapshot and changes synchronously until
-// cancellation or watch failure. The caller owns the goroutine running f.
 func (x *providerEtcd) watchNodeExtData(ctx context.Context, subKey string, f func(NodeEvent)) error {
 	if ctx == nil {
 		return errors.New("grain: nil context")
@@ -76,7 +73,6 @@ func (x *providerEtcd) watchNodeExtData(ctx context.Context, subKey string, f fu
 	if subKey != "" {
 		key += "/"
 	}
-	// Each exact subkey has a single node ID segment after its prefix.
 	matches := func(k []byte) bool { return subKey == "" || !strings.Contains(strings.TrimPrefix(string(k), key), "/") }
 	watchCtx, cancel := context.WithCancel(ctx)
 	defer cancel()

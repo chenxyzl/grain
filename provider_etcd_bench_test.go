@@ -14,11 +14,10 @@ func benchProvider(tb testing.TB, n int) *providerEtcd {
 	tb.Helper()
 	p := &providerEtcd{config: newConfig("bench", "0.0.1", nil)}
 	p.logger = discardLogger()
-	p.nodeMap = make(map[string]nodeState)
-	p.localProviderVersion.Store(1)
+	p.nodeMap = make(map[uint64]nodeState)
 	for i := 0; i < n; i++ {
 		id := uint64(i + 1)
-		p.nodeMap[strconv.FormatUint(id, 10)] = nodeState{
+		p.nodeMap[id] = nodeState{
 			NodeId: id, Address: "10.0.0." + strconv.FormatUint(id, 10) + ":5001",
 			Version: "0.0.1", Time: "2026-09-02 10:00:00",
 			Kinds: []string{"player", "room", "guild"},

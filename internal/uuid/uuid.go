@@ -8,19 +8,23 @@ import (
 )
 
 /*
-+-----------------------------------------------------------+
-| 42 Bit Timestamp | 10 Bit NodeID | 12 Bit Sequence ID |
-+-----------------------------------------------------------+
++----------------------------------------------------------------------+
+| 1 Bit Sign (0) | 42 Bit Timestamp | 9 Bit NodeID | 12 Bit Sequence   |
++----------------------------------------------------------------------+
+Always fits in a non-negative signed 64-bit integer (<= math.MaxInt64) for
+compatibility with MongoDB, GDScript, Java, SQL BIGINT, and int64 schemas.
 */
 
 const (
-	totalBits uint8  = 64
-	nodeBits  uint8  = 10                    // 节点 ID 的位数
-	stepBits  uint8  = 12                    // 序列号的位数
-	nodeMax   uint64 = -1 ^ (-1 << nodeBits) // 节点 ID 的最大值，用于检测溢出
-	stepMax   uint64 = -1 ^ (-1 << stepBits) // 序列号的最大值，用于检测溢出
-	timeShift        = nodeBits + stepBits   // 时间戳向左的偏移量
-	nodeShift        = stepBits              // 节点 ID 向左的偏移量
+	totalBits uint8  = 63                  // 有效位数（最高位保留为 0 符号位）
+	timeBits  uint8  = 42                  // 时间戳位数（139.4 年）
+	nodeBits  uint8  = 9                   // 节点 ID 位数（0..511，集群可用 1..511）
+	stepBits  uint8  = 12                  // 序列号位数（每毫秒 4096）
+	timeMax   uint64 = (1 << timeBits) - 1 // 时间戳最大值，确保最高符号位恒为 0
+	nodeMax   uint64 = (1 << nodeBits) - 1 // 节点 ID 最大值（511）
+	stepMax   uint64 = (1 << stepBits) - 1 // 序列号最大值（4095）
+	timeShift        = nodeBits + stepBits // 时间戳向左的偏移量（21）
+	nodeShift        = stepBits            // 节点 ID 向左的偏移量（12）
 
 	// epoch 是 id 时间戳字段的起点: id 编码的是 (当前毫秒 - epoch)。
 	// 1735689600000 = 2025-01-01T00:00:00Z (真 UTC); 42 位毫秒 = 139.4 年, 2164-05 用尽。
@@ -99,7 +103,7 @@ func (n *UUID) Generate() uint64 {
 	}
 
 	n.timestamp = now
-	result := (uint64(now)-epoch)<<timeShift | (n.node << nodeShift) | (n.step)
+	result := ((uint64(now)-epoch)&timeMax)<<timeShift | (n.node << nodeShift) | (n.step)
 
 	n.mu.Unlock()
 
@@ -110,5 +114,5 @@ func MaxNodeMax() uint64 {
 	return nodeMax
 }
 
-// AskStartID reserves the high bits for the node owning this generator.
+// AskStartID reserves the high payload bits (below the 0 sign bit) for the owning node.
 func (n *UUID) AskStartID() uint64 { return n.node << (totalBits - nodeBits) }

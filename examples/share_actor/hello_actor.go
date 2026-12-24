@@ -11,8 +11,8 @@ import (
 
 type HelloActor struct{ grain.BaseActor }
 
-func (x *HelloActor) Started() { x.Logger().Info("Started") }
-func (x *HelloActor) PreStop() { x.Logger().Info("PreStop") }
+func (x *HelloActor) Started() error { x.Logger().Info("Started"); return nil }
+func (x *HelloActor) PreStop()       { x.Logger().Info("PreStop") }
 func (x *HelloActor) Receive(context grain.Context) {
 	switch msg := context.Message().(type) {
 	case *testpb.HelloAsk: //ask-reply

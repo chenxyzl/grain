@@ -12,6 +12,7 @@ import (
 	"github.com/chenxyzl/grain/internal/ringbuffer"
 	"github.com/chenxyzl/grain/internal/testutil"
 	"github.com/chenxyzl/grain/internal/uuid"
+	"google.golang.org/protobuf/proto"
 )
 
 func discardLogger() *slog.Logger                             { return testutil.DiscardLogger() }
@@ -65,20 +66,47 @@ func fnv32aTwo(a, b string) uint32 {
 	return fnv32aAdd(fnv32aStart(a), b)
 }
 
-func withOptsDirectSelf(name string, address string, system *System) ActorOption {
-	return func(opts *actorOptions) {
-		opts.selfRef = newDirectActorRef(opts.kind, name, address, system)
+func resolveClusterAddress(clusterNodes []nodeState, kind string, name string) string {
+	gen := newRoutingGeneration(1, clusterNodes)
+	return resolveAddressFromAddrs(gen.byKind[kind], name)
+}
+
+func newContext(target *ActorRef, sender *ActorRef, message proto.Message, msgSnId uint64, system *System) Context {
+	return Context{
+		mailboxEntry: mailboxEntry{
+			target:  target,
+			sender:  sender,
+			msgSnId: msgSnId,
+			message: message,
+		},
+		system: system,
 	}
 }
 
-func withOptsClusterSelf(actorRef ActorRef) ActorOption {
-	return func(opts *actorOptions) {
+func (x *System) tellWithSender(target *ActorRef, msg proto.Message, sender *ActorRef, msgSnId uint64) {
+	x.tellEnvelope(mailboxEntry{target: target, sender: sender, msgSnId: msgSnId, message: msg})
+}
+
+func testEntry(target, sender *ActorRef, msg proto.Message, snId uint64) mailboxEntry {
+	return mailboxEntry{target: target, sender: sender, msgSnId: snId, message: msg}
+}
+
+func withOptsDirectSelf(name string, address string, system *System) ActorOption {
+	return func(opts *actorOptions) error {
+		opts.selfRef = newDirectActorRef(opts.kind, name, address, system)
+		return nil
+	}
+}
+
+func withOptsClusterSelf(actorRef *ActorRef) ActorOption {
+	return func(opts *actorOptions) error {
 		opts.selfRef = actorRef
 		opts.kind = opts.selfRef.Kind()
+		return nil
 	}
 }
 
-func newStubProcessor(ref ActorRef) *processorMailBox {
+func newStubProcessor(ref *ActorRef) *processorMailBox {
 	return &processorMailBox{actorOptions: actorOptions{selfRef: ref}}
 }
 
@@ -88,8 +116,6 @@ type captureActor struct {
 	sent chan Context
 }
 
-func (*captureActor) Started()              {}
-func (*captureActor) PreStop()              {}
 func (a *captureActor) Receive(ctx Context) { a.sent <- ctx }
 
 type capturedRoute struct {
@@ -97,19 +123,21 @@ type capturedRoute struct {
 	sent chan Context
 }
 
-func captureRoute(sys *System, ref ActorRef) *capturedRoute {
+func captureRoute(sys *System, ref *ActorRef) *capturedRoute {
 	sent := make(chan Context, 8)
 	act := &captureActor{sent: sent}
-	opts := newOpts(func() Actor { return act })
+	opts, err := newOpts(func() Actor { return act })
+	if err != nil {
+		panic(err)
+	}
 	opts.selfRef = ref
 	opts.kind = ref.Kind()
 	proc := &processorMailBox{
 		actorOptions: opts,
 		system:       sys,
-		mailbox:      ringbuffer.New[Context](8, 4096),
+		mailbox:      ringbuffer.New[mailboxEntry](8, 4096),
 		receiver:     act,
 	}
-	act._init(ref)
 	proc.initializeScheduling()
 	sys.registry.processes.Set(ref.ID(), proc)
 	proc.init()
@@ -124,7 +152,13 @@ type fakeProvider struct {
 
 func (f *fakeProvider) nodeSnapshot() ([]nodeState, int64) { return f.nodes, 1 }
 func (f *fakeProvider) nodesVersion() int64                { return 1 }
-func (f *fakeProvider) stop(bool)                          {}
+func (f *fakeProvider) setTxn(string, string) (bool, error) {
+	return true, nil
+}
+func (f *fakeProvider) removeTxn(string, string) (bool, error) {
+	return true, nil
+}
+func (f *fakeProvider) stop(bool) {}
 
 // newTestSystem builds a real *System on a fakeProvider: envelope and routing paths, no etcd.
 func newTestSystem(t *testing.T) *System { return newTestSystemTB(t) }

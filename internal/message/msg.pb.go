@@ -21,7 +21,7 @@ const (
 	_ = protoimpl.EnforceVersion(protoimpl.MaxVersion - 20)
 )
 
-//Initialized  -- call after actor new
+// Initialized  -- call after actor new
 type Initialize struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	unknownFields protoimpl.UnknownFields
@@ -58,7 +58,7 @@ func (*Initialize) Descriptor() ([]byte, []int) {
 	return file_internal_message_msg_proto_rawDescGZIP(), []int{0}
 }
 
-//Poison -- will stop a actor
+// Poison -- will stop a actor
 type Poison struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	unknownFields protoimpl.UnknownFields
@@ -95,7 +95,7 @@ func (*Poison) Descriptor() ([]byte, []int) {
 	return file_internal_message_msg_proto_rawDescGZIP(), []int{1}
 }
 
-//Error --
+// Error --
 type ErrCode struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Code          int32                  `protobuf:"varint,1,opt,name=code,proto3" json:"code,omitempty"`
@@ -148,7 +148,7 @@ func (x *ErrCode) GetDes() string {
 	return ""
 }
 
-//Subscribe -- for event_stream
+// Subscribe -- for event_stream
 type Subscribe struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	ActorId       string                 `protobuf:"bytes,1,opt,name=actorId,proto3" json:"actorId,omitempty"`
@@ -201,7 +201,7 @@ func (x *Subscribe) GetEventName() string {
 	return ""
 }
 
-//Unsubscribe -- form event_stream
+// Unsubscribe -- form event_stream
 type Unsubscribe struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	ActorId       string                 `protobuf:"bytes,1,opt,name=actorId,proto3" json:"actorId,omitempty"`

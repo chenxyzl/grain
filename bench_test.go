@@ -15,11 +15,9 @@ import (
 // sink drains messages without doing any work, so timings reflect the send path.
 type sink struct{ BaseActor }
 
-func (a *sink) Started()            {}
-func (a *sink) PreStop()            {}
 func (a *sink) Receive(ctx Context) {}
 
-func benchSystem(tb testing.TB) (*System, ActorRef, *int64) {
+func benchSystem(tb testing.TB) (*System, *ActorRef, *int64) {
 	sys := newTestSystemTB(tb)
 	// producer outruns drainer, so count overflows instead of benchmarking the default WARN log
 	overflow := new(int64)
@@ -41,7 +39,7 @@ func BenchmarkTellLocal(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for b.Loop() {
-		sys.tellWithSender(ref, msg, nil, 1)
+		sys.tell(ref, msg)
 		n++
 	}
 	b.StopTimer()
@@ -65,11 +63,11 @@ func BenchmarkRegistryGet(b *testing.B) {
 func BenchmarkRingBufferPushPop(b *testing.B) {
 	sys, ref, _ := benchSystem(b)
 	proc := sys.registry.lookup(ref.ID())
-	ctx := newContext(ref, nil, &message.Unsubscribe{EventName: "x"}, 1, sys)
+	entry := mailboxEntry{target: ref, message: &message.Unsubscribe{EventName: "x"}, msgSnId: 1}
 	b.ReportAllocs()
 	b.ResetTimer()
 	for b.Loop() {
-		proc.mailbox.Push(ctx)
+		proc.mailbox.Push(entry)
 		proc.mailbox.Pop()
 	}
 }
@@ -97,8 +95,6 @@ func BenchmarkCalcAddr(b *testing.B) {
 // replier answers every request, so Ask completes a full round trip.
 type benchReplier struct{ BaseActor }
 
-func (a *benchReplier) Started() {}
-func (a *benchReplier) PreStop() {}
 func (a *benchReplier) Receive(ctx Context) {
 	if _, ok := ctx.Message().(*message.Subscribe); ok {
 		ctx.Reply(&message.Unsubscribe{EventName: "r"})

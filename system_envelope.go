@@ -1,6 +1,8 @@
 package grain
 
 import (
+	"fmt"
+
 	"github.com/chenxyzl/grain/internal/message"
 	"github.com/chenxyzl/grain/internal/remote"
 	"google.golang.org/protobuf/proto"
@@ -8,74 +10,159 @@ import (
 	"google.golang.org/protobuf/reflect/protoregistry"
 )
 
-// msgNameInitialize is the wire name of the activation signal, taken from the message itself so a
-// proto rename cannot silently reopen the hole below. Compared as a string before any
-// unmarshalling, so a hostile envelope costs one comparison.
-var msgNameInitialize = string(proto.MessageName(msgInitialize))
+// Wire names of internal framework control messages guarded on inbound envelopes.
+var (
+	msgNameInitialize  = string(proto.MessageName(msgInitialize))
+	msgNamePoison      = string(proto.MessageName(msgPoison))
+	msgNameSubscribe   = string(proto.MessageName((*message.Subscribe)(nil)))
+	msgNameUnsubscribe = string(proto.MessageName((*message.Unsubscribe)(nil)))
+)
 
 func (x *System) recvEnvelope(envelope *remote.Envelope) {
-	// Entry point for data from another node, so treat it as untrusted: nil-safe getters only,
-	// and reject nil rather than panic on the grpc handler goroutine, which has no recover.
 	if envelope == nil {
 		x.Logger().Error("recvEnvelope, nil envelope")
 		return
 	}
 	msgName := envelope.GetMsgName()
-	// Initialize is the framework's own activation signal, and it is a normally registered proto,
-	// so without this check any peer could name it in an envelope and have invoke() re-run start()
-	// on a live actor: Started() a second time on a running actor, or — for a cluster grain — a
-	// setTxn against our own key, which fails and then tears the grain down via its own valid lock.
-	// Poison is deliberately NOT rejected: routing it is exactly how a remote stop works.
 	if msgName == msgNameInitialize {
 		x.Logger().Error("recvEnvelope, refusing a remote framework control message",
 			"actor", envelope.GetTarget(), "msgName", msgName)
 		return
 	}
-	typ, err := protoregistry.GlobalTypes.FindMessageByName(protoreflect.FullName(msgName))
-	if err != nil {
-		x.Logger().Error("recvEnvelope, unregister msg type", "actor", envelope.GetTarget(), "msgName", msgName, "err", err)
-		return
-	}
-	bodyMsg := typ.New().Interface()
-	err = proto.Unmarshal(envelope.GetContent(), bodyMsg)
-	if err != nil {
-		x.Logger().Error("recvEnvelope, msg unmarshal err", "actor", envelope.GetTarget(), "msgName", msgName, "err", err)
-		return
-	}
-	// A target is mandatory; without one there is nothing to route to
-	if envelope.GetTarget() == "" {
+	// Validate target BEFORE any registry lookup or protobuf unmarshalling.
+	targetStr := envelope.GetTarget()
+	if targetStr == "" {
 		x.Logger().Error("recvEnvelope, empty target", "msgName", msgName)
 		return
 	}
-	// A sender is optional, and "" must stay nil, or `ctx.Sender() != nil` is a false positive
-	var sender ActorRef
+	target := newActorRefFromAID(targetStr, x)
+	if !target.isValid() {
+		x.Logger().Error("recvEnvelope, invalid target", "actor", targetStr, "msgName", msgName)
+		return
+	}
+	// Parse optional sender early so decode/routing errors can fail-fast a waiting remote Ask.
+	var sender *ActorRef
 	if s := envelope.GetSender(); s != "" {
 		sender = newActorRefFromAID(s, x)
+		if !sender.isValid() {
+			sender = nil
+		}
 	}
-	target := newActorRefFromAID(envelope.GetTarget(), x)
+	// Never re-forward an inbound direct envelope aimed at another node.
+	if target.isDirect() && target.directAddress() != x.addr {
+		x.Logger().Warn("recvEnvelope, refusing to forward non-local direct target",
+			"actor", targetStr, "localAddr", x.addr)
+		x.bestEffortRejectRemoteAsk(sender, target, message.WithErrCode(message.CodeActorNotFound, "direct target does not belong to this node"))
+		return
+	}
+	// Protect internal framework actors from remote control injection: outbound write_stream
+	// actors are strictly local, and system actors (event_stream) only accept user broadcasts.
+	if target.Kind() == defaultWriteStreamKind {
+		x.Logger().Warn("recvEnvelope, refusing remote envelope targeting write_stream",
+			"actor", targetStr, "msgName", msgName)
+		x.bestEffortRejectRemoteAsk(sender, target, message.WithErrCode(message.CodeActorNotFound, "cannot target internal write_stream remotely"))
+		return
+	}
+	if target.Kind() == defaultSystemKind && (msgName == msgNamePoison || msgName == msgNameSubscribe || msgName == msgNameUnsubscribe) {
+		x.Logger().Warn("recvEnvelope, refusing remote control message targeting system actor",
+			"actor", targetStr, "msgName", msgName)
+		x.bestEffortRejectRemoteAsk(sender, target, message.WithErrCode(message.CodeActorNotFound, "cannot send control message to system actor remotely"))
+		return
+	}
+	typ, err := protoregistry.GlobalTypes.FindMessageByName(protoreflect.FullName(msgName))
+	if err != nil {
+		x.Logger().Error("recvEnvelope, unregister msg type", "actor", targetStr, "msgName", msgName, "err", err)
+		x.handleDecodeFailure(sender, target, message.WithErr(fmt.Sprintf("unregistered message type: %s", msgName)))
+		return
+	}
+	bodyMsg := typ.New().Interface()
+	if err := proto.Unmarshal(envelope.GetContent(), bodyMsg); err != nil {
+		x.Logger().Error("recvEnvelope, msg unmarshal err", "actor", targetStr, "msgName", msgName, "err", err)
+		x.handleDecodeFailure(sender, target, message.WithErr(fmt.Sprintf("unmarshal %s failed: %v", msgName, err)))
+		return
+	}
 	if x.isStopping() {
-		// No forwarding or activation during teardown. Replies can still race
-		// the shutdown wakeup. A remote rejection needs an existing return stream;
-		// avoid calling sender.Tell when no stream exists so we don't emit a second
-		// dead letter for the framework's own error reply.
+		// No forwarding or activation during teardown. Replies can still race shutdown wakeup.
 		if target.isAsk() && target.isDirect() && target.directAddress() == x.addr {
 			x.pending.deliverReply(target.askSnId(), bodyMsg)
 			return
 		}
-		if sender != nil && sender.isDirect() && sender.isAsk() && !target.isAsk() {
-			if sender.directAddress() == x.addr {
-				x.pending.deliverReply(sender.askSnId(), message.WithErrCode(message.CodeSystemStopping, "actor system is stopping"))
-			} else if route := x.routing.resolve(x, sender); route.stream != nil {
-				if proc := x.registry.lookup(route.stream.ID()); proc != nil {
-					rejection := newContext(sender, nil, message.WithErrCode(message.CodeSystemStopping, "actor system is stopping"), x.nextSnId(), x)
-					// Use enqueue so a closed or full return stream silently drops this
-					// best-effort rejection instead of emitting a second dead letter.
-					proc.enqueue(rejection)
-				}
-			}
-		}
-		x.emitDeadLetter(DeadLetter{Target: target, Sender: sender, Message: bodyMsg, MsgSnId: envelope.GetMsgSnId(), Reason: DeadLetterReasonStopped})
+		x.bestEffortRejectRemoteAsk(sender, target, message.WithErrCode(message.CodeSystemStopping, "actor system is stopping"))
+		x.emitDeadLetter(DeadLetter{
+			Target:  target,
+			Sender:  sender,
+			Message: bodyMsg,
+			MsgSnId: envelope.GetMsgSnId(),
+			Reason:  DeadLetterReasonStopped,
+		})
 		return
 	}
-	x.tellWithSender(target, bodyMsg, sender, envelope.GetMsgSnId())
+	hops := envelope.GetHops()
+	if hops == 0 {
+		hops = 1
+	}
+	x.tellEnvelope(mailboxEntry{
+		target:  target,
+		sender:  sender,
+		msgSnId: envelope.GetMsgSnId(),
+		message: bodyMsg,
+		hops:    hops,
+	})
+}
+
+// handleDecodeFailure routes a wire decode error (unregistered message type or corrupt
+// protobuf payload) back to the waiting Ask:
+//   - Local reply endpoints (target.isAsk()) wake the local pending waiter directly.
+//   - Ordinary Tells or envelopes without a valid Ask sender log only and open no stream.
+//   - While running, known cluster members reuse replyFailure so even a first-time Ask
+//     without an existing return stream fails fast instead of waiting for ErrAskTimeout.
+//   - While stopping or for unknown/untrusted sender addresses, fall back to
+//     bestEffortRejectRemoteAsk so we never dial arbitrary addresses or spawn streams on shutdown.
+func (x *System) handleDecodeFailure(sender *ActorRef, target *ActorRef, errMsg *message.ErrCode) {
+	if target.isAsk() {
+		x.pending.deliverReply(target.askSnId(), errMsg)
+		return
+	}
+	if sender == nil || !sender.isDirect() || !sender.isAsk() {
+		return
+	}
+	if sender.directAddress() == x.addr {
+		x.pending.deliverReply(sender.askSnId(), errMsg)
+		return
+	}
+	if !x.isStopping() && x.isClusterMemberAddr(sender.directAddress()) {
+		x.replyFailure(mailboxEntry{target: target, sender: sender}, errMsg)
+		return
+	}
+	x.bestEffortRejectRemoteAsk(sender, target, errMsg)
+}
+
+func (x *System) isClusterMemberAddr(addr string) bool {
+	if addr == "" {
+		return false
+	}
+	nodes, _ := x.clusterProvider.nodeSnapshot()
+	for i := range nodes {
+		if nodes[i].Address == addr {
+			return true
+		}
+	}
+	return false
+}
+
+// bestEffortRejectRemoteAsk replies to a remote Ask using an already-open return stream (or
+// local pending table) without spawning new streams or emitting secondary dead letters.
+func (x *System) bestEffortRejectRemoteAsk(sender *ActorRef, target *ActorRef, errMsg *message.ErrCode) {
+	if sender == nil || !sender.isDirect() || !sender.isAsk() || target.isAsk() {
+		return
+	}
+	if sender.directAddress() == x.addr {
+		x.pending.deliverReply(sender.askSnId(), errMsg)
+		return
+	}
+	if streamRef := x.routing.lookupStreamRef(sender.directAddress()); streamRef != nil {
+		if proc := x.registry.lookup(streamRef.ID()); proc != nil {
+			proc.enqueue(mailboxEntry{target: sender, message: errMsg})
+		}
+	}
 }

@@ -1,23 +1,23 @@
 package message
 
 import (
-	"errors"
 	"strconv"
 )
 
 type Code int32
 
 const (
-	CodeErr           Code = -1 //all err
-	CodeActorNotFound Code = -2 //actor not found
-	//CodeAskNotRunning: a blocking Ask was attempted outside the actor's running phase (from
-	//Started() or PreStop()). Distinguishes that programming error from runtime failures.
-	CodeAskNotRunning Code = -3
-	// CodeAskInvalidContext: Ask was called outside the owning actor handler goroutine.
-	CodeAskInvalidContext Code = -4
-	// CodeSystemStopping: the system no longer accepts new Ask requests.
-	CodeSystemStopping Code = -5
-	CodeAskTimeout     Code = -6
+	CodeErr               Code = -1  // generic error
+	CodeActorNotFound     Code = -2  // actor not found
+	CodeAskNotRunning     Code = -3  // Ask attempted outside the actor's running phase
+	CodeAskInvalidContext Code = -4  // Ask called outside the owning actor handler goroutine
+	CodeSystemStopping    Code = -5  // system is stopping
+	CodeAskTimeout        Code = -6  // Ask reply timed out
+	CodeMailboxOverflow   Code = -7  // target mailbox overflowed
+	CodeRemoteUnreachable Code = -8  // remote peer stream unreachable
+	CodeActorStopped      Code = -9  // target actor already stopped
+	CodeForwardHopLimit   Code = -10 // message exceeded remote forwarding hop limit
+	CodeNilTarget         Code = -11 // target actor reference is nil
 )
 
 // Error provides a stable description for a framework code.
@@ -33,6 +33,16 @@ func (c Code) Error() string {
 		return "actor system is stopping"
 	case CodeAskTimeout:
 		return "ask reply timeout"
+	case CodeMailboxOverflow:
+		return "mailbox overflow"
+	case CodeRemoteUnreachable:
+		return "remote node unreachable"
+	case CodeActorStopped:
+		return "actor stopped"
+	case CodeForwardHopLimit:
+		return "forward hop limit exceeded"
+	case CodeNilTarget:
+		return "target actor is nil"
 	}
 	return "ErrCode, code:" + strconv.Itoa(int(c))
 }
@@ -42,8 +52,7 @@ func (x *ErrCode) Error() string {
 }
 
 // Is matches by CODE only, ignoring Des; that is what makes errors.Is work on an ErrCode
-// instead of comparing raw int32s. target may be a Code (usual) or another *ErrCode, where only
-// codes are compared, so a different description still matches. Anything else does not match.
+// instead of comparing raw int32s.
 func (x *ErrCode) Is(target error) bool {
 	if x == nil {
 		return false
@@ -57,32 +66,10 @@ func (x *ErrCode) Is(target error) bool {
 	return false
 }
 
-// CodeOf pulls the Code out of an error chain, reporting false if there is none. Use it to
-// switch over several codes at once, where a chain of errors.Is calls would be clumsy.
-func CodeOf(err error) (Code, bool) {
-	var e *ErrCode
-	if errors.As(err, &e) && e != nil {
-		return Code(e.Code), true
-	}
-	var c Code
-	if errors.As(err, &c) {
-		return c, true
-	}
-	return 0, false
-}
-
 func WithErr(des string) *ErrCode {
 	return &ErrCode{Code: int32(CodeErr), Des: des}
 }
 
-func WithErrCode(code Code, des ...string) *ErrCode {
-	var allDes string
-	for _, de := range des {
-		if allDes == "" {
-			allDes = de
-		} else {
-			allDes = allDes + "\n" + de
-		}
-	}
-	return &ErrCode{Code: int32(code), Des: allDes}
+func WithErrCode(code Code, des string) *ErrCode {
+	return &ErrCode{Code: int32(code), Des: des}
 }

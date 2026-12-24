@@ -2,37 +2,35 @@ package grain
 
 import (
 	"fmt"
-	"slices"
 	"time"
 )
 
 func (x *System) clusterMemberChanged() {
-	clusterNodes, clusterProviderVersion := x.clusterProvider.nodeSnapshot()
-	x.Logger().Warn("cluster node changed", "clusterProviderVersion", clusterProviderVersion)
+	gen := x.routing.currentGeneration(x.clusterProvider)
+	x.Logger().Warn("cluster node changed", "clusterProviderVersion", gen.version)
 	addr := x.addr
-	// rangeIt invokes the callback outside the registry lock, so the hashing below is unlocked
+	// rangeIt invokes the callback outside registry locks; reuse pre-indexed gen.byKind.
 	x.registry.rangeIt(func(key string, v *processorMailBox) {
 		self := v.self()
 		if self.isDirect() {
 			return
 		}
-		newAddr := resolveClusterAddress(clusterNodes, self.Kind(), self.Name())
+		newAddr := resolveAddressFromAddrs(gen.byKind[self.Kind()], self.Name())
 		if newAddr != "" && newAddr != addr {
-			// no longer owned by this node: stop it (a stateful actor persists in PreStop and
-			// reloads in Started on the new owner). v.poison(), not x.Poison(self): that would
-			// hit Poison's "not in registry -> tell(poison)" fallback, which for a cluster ref
-			// spawns the actor just to kill it.
 			v.poison()
 		}
 	})
 }
 
-func (x *System) activateClusterActor(ref ActorRef) (*processorMailBox, error) {
+func (x *System) activateClusterActor(ref *ActorRef) (*processorMailBox, error) {
 	kind, ok := x.config.kinds[ref.Kind()]
 	if !ok {
 		return nil, ErrActorNotFound
 	}
-	opts := newOpts(kind.producer, kind.opts...)
+	opts, err := newOpts(kind.producer, kind.opts...)
+	if err != nil {
+		return nil, err
+	}
 	// A forwarded or scheduled reference may belong to another System.
 	// Keep the caller's reference intact and bind Self to the activating node.
 	if ref.ownerSystem() != x {
@@ -42,14 +40,17 @@ func (x *System) activateClusterActor(ref ActorRef) (*processorMailBox, error) {
 	return getOrSpawnProcessor(x, opts)
 }
 
-func (x *System) ownsClusterRegistration(ref ActorRef) bool {
-	return ref.isCluster() && slices.Contains(x.config.state.Kinds, ref.Kind())
+func (x *System) ownsClusterRegistration(ref *ActorRef) bool {
+	if !ref.isCluster() {
+		return false
+	}
+	_, ok := x.config.kinds[ref.Kind()]
+	return ok
 }
 
 // registerClusterActor acquires the cluster's single-activation lock for ref when it is a
-// cluster grain hosted by this node. setTxn is create-only and stores this node's address,
-// which removeTxn compares against so a node that lost a race can never release the winner's lock.
-func (x *System) registerClusterActor(ref ActorRef) (bool, error) {
+// cluster grain hosted by this node.
+func (x *System) registerClusterActor(ref *ActorRef) (bool, error) {
 	if !x.ownsClusterRegistration(ref) {
 		return false, nil
 	}
@@ -62,12 +63,18 @@ func (x *System) registerClusterActor(ref ActorRef) (bool, error) {
 		backoff = defaultRegisterBackoff
 	}
 	maxBackoff := max(backoff, maxRegisterBackoff)
+	key := x.config.getActorRegisterName(ref)
+	addr := x.config.state.Address
 	wait := backoff
-	// Backoff sits BETWEEN attempts only, so a doomed run does not burn a final wait with
-	// Started() blocked. Abort immediately when the owning system enters shutdown (via
-	// stoppingChan, NOT Done(), because Done() only closes after actor drain finishes).
+	uncertain := false
+	cleanupUncertain := func() {
+		if uncertain {
+			_, _ = x.clusterProvider.removeTxn(key, addr)
+		}
+	}
 	for i := range attempts {
 		if x.isStopping() {
+			cleanupUncertain()
 			return false, ErrSystemStopping
 		}
 		if i > 0 {
@@ -76,9 +83,11 @@ func (x *System) registerClusterActor(ref ActorRef) (bool, error) {
 			case <-timer.C:
 			case <-x.stoppingChan():
 				timer.Stop()
+				cleanupUncertain()
 				return false, ErrSystemStopping
 			}
 			if x.isStopping() {
+				cleanupUncertain()
 				return false, ErrSystemStopping
 			}
 			if wait < maxBackoff/2 {
@@ -87,23 +96,26 @@ func (x *System) registerClusterActor(ref ActorRef) (bool, error) {
 				wait = maxBackoff
 			}
 		}
-		ok, err := x.clusterProvider.setTxn(x.config.getActorRegisterName(ref), x.config.state.Address)
+		ok, err := x.clusterProvider.setTxn(key, addr)
 		if err != nil {
+			uncertain = true
 			if i+1 == attempts {
+				cleanupUncertain()
 				return false, fmt.Errorf("register %s: %w", ref.ID(), err)
 			}
 			continue
 		}
+		uncertain = false
 		if ok {
 			return true, nil
 		}
 	}
+	cleanupUncertain()
 	return false, fmt.Errorf("failed register cluster actor to clusterProvider, ref:%v", ref.ID())
 }
 
 // unregisterClusterActor releases the single-activation lock owned by this node.
-// Reported rather than swallowed because a failed delete leaves a stale routing entry.
-func (x *System) unregisterClusterActor(ref ActorRef) error {
+func (x *System) unregisterClusterActor(ref *ActorRef) error {
 	if !x.ownsClusterRegistration(ref) {
 		return nil
 	}

@@ -17,8 +17,6 @@ type dispatchBenchmarkActor struct {
 	completed chan struct{}
 }
 
-func (*dispatchBenchmarkActor) Started() {}
-func (*dispatchBenchmarkActor) PreStop() {}
 func (a *dispatchBenchmarkActor) Receive(ctx Context) {
 	if ctx.Message().(*message.Subscribe).EventName == "last" {
 		a.completed <- struct{}{}
@@ -52,12 +50,10 @@ func BenchmarkActorDispatch(b *testing.B) {
 
 type cycleBenchmarkActor struct {
 	BaseActor
-	target ActorRef
+	target *ActorRef
 	middle bool
 }
 
-func (*cycleBenchmarkActor) Started() {}
-func (*cycleBenchmarkActor) PreStop() {}
 func (a *cycleBenchmarkActor) Receive(ctx Context) {
 	request := ctx.Message().(*message.Subscribe)
 	if request.EventName == "callback" {
@@ -110,7 +106,7 @@ func BenchmarkIdleActorFootprint(b *testing.B) {
 		goroutinesBefore := runtime.NumGoroutine()
 		sys := newTestSystemTB(b)
 		var started atomic.Int32
-		refs := make([]ActorRef, 0, actors)
+		refs := make([]*ActorRef, 0, actors)
 		for i := range actors {
 			ref, err := sys.SpawnNamed(func() Actor { return &footprintActor{started: &started} }, strconv.Itoa(i))
 			if err != nil {
@@ -160,6 +156,5 @@ type footprintActor struct {
 	started *atomic.Int32
 }
 
-func (a *footprintActor) Started()      { a.started.Add(1) }
-func (*footprintActor) Receive(Context) {}
-func (*footprintActor) PreStop()        {}
+func (a *footprintActor) Started() error { a.started.Add(1); return nil }
+func (*footprintActor) Receive(Context)  {}

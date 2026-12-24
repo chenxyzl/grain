@@ -39,14 +39,14 @@ func TestEtcdKeyLayoutIsStable(t *testing.T) {
 func TestMemberPathRoundTripsThroughParse(t *testing.T) {
 	x := &providerEtcd{config: newConfig("mygame", "0.0.1", nil)}
 	x.logger = discardLogger()
-	x.nodeMap = make(map[string]nodeState)
+	x.nodeMap = make(map[uint64]nodeState)
 	for _, id := range []uint64{1, 9, 10, 512, 1023} {
 		key := x.config.getMemberPath(id)
 		x.applyMemberLocked(mvccpb.PUT, key, []byte(`{"NodeId":`+strconv.FormatUint(id, 10)+`,"Address":"10.0.0.1:1"}`))
 	}
 	x.publishNodesLocked()
 	for _, id := range []uint64{1, 9, 10, 512, 1023} {
-		if _, ok := x.nodeMap[strconv.FormatUint(id, 10)]; !ok {
+		if _, ok := x.nodeMap[id]; !ok {
 			t.Errorf("node %d is not keyed by its id after parsing %q",
 				id, x.config.getMemberPath(id))
 		}
@@ -113,8 +113,6 @@ type subscriberActor struct {
 	seen chan string
 }
 
-func (a *subscriberActor) Started() {}
-func (a *subscriberActor) PreStop() {}
 func (a *subscriberActor) Receive(ctx Context) {
 	if _, ok := ctx.Message().(*message.ErrCode); ok {
 		a.seen <- a.Self().ID()

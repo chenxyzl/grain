@@ -14,7 +14,6 @@ import (
 	"github.com/chenxyzl/grain/internal/message"
 	"github.com/chenxyzl/grain/internal/ringbuffer"
 	"github.com/timandy/routine"
-	"google.golang.org/protobuf/proto"
 )
 
 type schedulerTestActor struct {
@@ -24,10 +23,11 @@ type schedulerTestActor struct {
 	onStop    func()
 }
 
-func (a *schedulerTestActor) Started() {
+func (a *schedulerTestActor) Started() error {
 	if a.onStart != nil {
 		a.onStart()
 	}
+	return nil
 }
 func (a *schedulerTestActor) Receive(ctx Context) {
 	if a.onReceive != nil {
@@ -60,7 +60,7 @@ func TestSchedulerIdleRestartPreservesActorLifecycle(t *testing.T) {
 	p := newTestProcessor(sys, actor, 8)
 	p.init()
 	for i := 1; i <= 5; i++ {
-		p.send(newContext(p.self(), nil, &message.Subscribe{}, 0, sys))
+		p.send(testEntry(p.self(), nil, &message.Subscribe{}, 0))
 		if got := receiveTestValue(t, processed); got != i {
 			t.Fatalf("state lost: %d", got)
 		}
@@ -87,7 +87,7 @@ func TestSchedulerRetirementRacesSendAndPoison(t *testing.T) {
 	for range senders {
 		wg.Go(func() {
 			for range messages {
-				p.send(newContext(p.self(), nil, &message.Subscribe{}, 0, sys))
+				p.send(testEntry(p.self(), nil, &message.Subscribe{}, 0))
 				runtime.Gosched()
 			}
 		})
@@ -115,7 +115,7 @@ func TestSchedulerParksWhileCallSuspended(t *testing.T) {
 	}}
 	p := newTestProcessor(sys, actor, 8)
 	p.init()
-	p.send(newContext(p.self(), nil, &message.Subscribe{}, 0, sys))
+	p.send(testEntry(p.self(), nil, &message.Subscribe{}, 0))
 	receiveTestValue(t, blocked)
 	waitFor(t, func() bool { return schedulerIdle(p) }, "successor to park while call is suspended")
 	if p.scheduler.unfinishedCalls.Load() != 1 {
@@ -150,7 +150,7 @@ func TestSchedulerGoexitAndPanicDoNotLoseCompletion(t *testing.T) {
 			p := newTestProcessor(sys, actor, 8)
 			p.init()
 			for range 2 {
-				p.send(newContext(p.self(), nil, &message.Subscribe{}, 0, sys))
+				p.send(testEntry(p.self(), nil, &message.Subscribe{}, 0))
 			}
 			receiveTestValue(t, done)
 			p.poison()
@@ -167,7 +167,7 @@ func TestExecutionScopeSurvivesProfilerLabels(t *testing.T) {
 	}}
 	p := newTestProcessor(sys, actor, 8)
 	p.init()
-	p.send(newContext(p.self(), nil, &message.Subscribe{}, 0, sys))
+	p.send(testEntry(p.self(), nil, &message.Subscribe{}, 0))
 	if !receiveTestValue(t, result) {
 		t.Fatal("pprof labels lost the execution scope")
 	}
@@ -214,11 +214,11 @@ func TestAskPanicRestoresExecutionBeforeRecover(t *testing.T) {
 	}}
 	p = newTestProcessor(sys, actor, 8)
 	prov.onResolve = func() {
-		p.send(newContext(p.self(), nil, &message.Subscribe{EventName: "inserted"}, 0, sys))
+		p.send(testEntry(p.self(), nil, &message.Subscribe{EventName: "inserted"}, 0))
 		<-inserted
 	}
 	p.init()
-	p.send(newContext(p.self(), nil, &message.Subscribe{EventName: "outer"}, 0, sys))
+	p.send(testEntry(p.self(), nil, &message.Subscribe{EventName: "outer"}, 0))
 	receiveTestValue(t, inserted)
 	select {
 	case <-recovered:
@@ -238,21 +238,26 @@ func TestAskPanicRestoresExecutionBeforeRecover(t *testing.T) {
 func TestPendingRegistrationIsClosedAtomically(t *testing.T) {
 	sys := newTestSystem(t)
 	var wg sync.WaitGroup
-	replies := make(chan chan proto.Message, 200)
+	type pendingItem struct {
+		id uint64
+		w  *pendingWaiter
+	}
+	replies := make(chan pendingItem, 200)
 	for range 200 {
 		wg.Go(func() {
 			id := sys.nextSnId()
-			reply := sys.registerAsk(id)
-			if reply != nil {
-				replies <- reply
+			w := sys.registerAsk(id)
+			if w != nil {
+				replies <- pendingItem{id, w}
 			}
 		})
 	}
 	sys.pending.wakePendingAsks()
 	wg.Wait()
 	close(replies)
-	for reply := range replies {
-		value := receiveTestValue(t, reply)
+	for item := range replies {
+		value := receiveTestValue(t, item.w.ch)
+		sys.pending.cancelAsk(item.id, item.w)
 		err, ok := value.(*message.ErrCode)
 		if !ok || !errors.Is(err, message.CodeSystemStopping) {
 			t.Fatalf("unexpected shutdown reply: %v", value)
@@ -290,15 +295,15 @@ func TestSchedulerResumeSurvivesFullMailbox(t *testing.T) {
 	}}
 	p := newTestProcessor(sys, actor, 1)
 	startup, _ := p.mailbox.Pop()
-	p.mailbox = ringbuffer.New[Context](1, 1)
+	p.mailbox = ringbuffer.New[mailboxEntry](1, 1)
 	p.mailbox.Push(startup)
 	p.init()
 	waitFor(t, func() bool { return p.lifecycleIs(actorStarted) }, "startup to leave the capacity-one mailbox")
-	p.send(newContext(p.self(), nil, &message.Subscribe{EventName: "ask"}, 0, sys))
+	p.send(testEntry(p.self(), nil, &message.Subscribe{EventName: "ask"}, 0))
 	receiveTestValue(t, waiting)
-	p.send(newContext(p.self(), nil, &message.Subscribe{EventName: "block"}, 0, sys))
+	p.send(testEntry(p.self(), nil, &message.Subscribe{EventName: "block"}, 0))
 	receiveTestValue(t, entered)
-	p.send(newContext(p.self(), nil, &message.Subscribe{EventName: "queued"}, 0, sys))
+	p.send(testEntry(p.self(), nil, &message.Subscribe{EventName: "queued"}, 0))
 	close(release) // resume waits for execution permission independently of the full mailbox
 	p.poison()
 	close(finish)
@@ -316,10 +321,13 @@ func TestAskWithAnotherActorsBaseIsRejected(t *testing.T) {
 		result <- err
 	}}
 	// Use a different identity; the helper's default name is reused by ordinary tests.
-	options := newOpts(func() Actor { return actor }, withOptsDirectSelf("second", "test", sys))
+	options, err := newOpts(func() Actor { return actor }, withOptsDirectSelf("second", "test", sys))
+	if err != nil {
+		t.Fatal(err)
+	}
 	p := newTestProcessorWithOpts(sys, actor, 8, options)
 	p.init()
-	p.send(newContext(p.self(), nil, &message.Subscribe{}, 0, sys))
+	p.send(testEntry(p.self(), nil, &message.Subscribe{}, 0))
 	if err := receiveTestValue(t, result); !errors.Is(err, ErrAskInvalidContext) {
 		t.Fatalf("wrong actor accepted: %v", err)
 	}
@@ -343,9 +351,12 @@ func TestSchedulerStartedFailureCleansUpOnce(t *testing.T) {
 				panic("start failed")
 			}, onStop: func() { stops.Add(1) }, onReceive: func(ctx Context) { receives.Add(1) }}
 			ref := newClusterActorRef("player", "start-failure", sys)
-			opts := newOpts(func() Actor { return actor }, withOptsClusterSelf(ref))
+			opts, err := newOpts(func() Actor { return actor }, withOptsClusterSelf(ref))
+			if err != nil {
+				t.Fatal(err)
+			}
 			p := newTestProcessorWithOpts(sys, actor, 8, opts)
-			p.send(newContext(p.self(), nil, &message.Subscribe{}, 0, sys))
+			p.send(testEntry(p.self(), nil, &message.Subscribe{}, 0))
 			waitFor(t, func() bool { return p.lifecycleIs(actorStopped) }, "failed Started cleanup")
 			if unregisters.Load() != 1 || stops.Load() != 0 || receives.Load() != 0 {
 				t.Fatal("startup failure violated lifecycle cleanup")
@@ -384,7 +395,10 @@ func TestSchedulerPreStopFailureCleansUpOnce(t *testing.T) {
 				},
 			}
 			ref := newClusterActorRef("player", "stop-failure", sys)
-			opts := newOpts(func() Actor { return actor }, withOptsClusterSelf(ref))
+			opts, err := newOpts(func() Actor { return actor }, withOptsClusterSelf(ref))
+			if err != nil {
+				t.Fatal(err)
+			}
 			p := newTestProcessorWithOpts(sys, actor, 8, opts)
 			p.init()
 			receiveTestValue(t, started)
@@ -398,15 +412,18 @@ func TestSchedulerPreStopFailureCleansUpOnce(t *testing.T) {
 				return p.scheduler.drainStatus.Load() == int32(drainStopped)
 			}, "failed PreStop to stop draining")
 
-			// stopped is published before the deferred gate cleanup, so acquire
-			// with a timeout and inspect the plain fields under the permit.
 			gate := &p.scheduler.executionGate
+			locked := make(chan struct{})
+			go func() {
+				gate.mu.Lock()
+				close(locked)
+			}()
 			select {
-			case <-gate.executionPermit:
+			case <-locked:
 				lifecycle := p.lifecycle.lifecycleState
 				owner := gate.executionOwnerID.Load()
 				retained := gate.executingCall != nil
-				gate.executionPermit <- struct{}{}
+				gate.mu.Unlock()
 				if lifecycle != actorStopped || owner != 0 || retained {
 					t.Fatalf("incomplete cleanup: lifecycle=%v owner=%d retained=%v", lifecycle, owner, retained)
 				}
@@ -432,10 +449,12 @@ func TestSchedulerPreStopFailureCleansUpOnce(t *testing.T) {
 func TestExecutionScopeIsNotInheritedByRoutineGo(t *testing.T) {
 	sys := newFakeSys()
 	result := make(chan bool, 1)
-	actor := &schedulerTestActor{onReceive: func(ctx Context) { routine.Go(func() { result <- currentTestExecution(ctx) == nil }) }}
+	actor := &schedulerTestActor{onReceive: func(ctx Context) {
+		routine.Go(func() { result <- currentTestExecution(ctx) == nil })
+	}}
 	p := newTestProcessor(sys, actor, 8)
 	p.init()
-	p.send(newContext(p.self(), nil, &message.Subscribe{}, 0, sys))
+	p.send(testEntry(p.self(), nil, &message.Subscribe{}, 0))
 	if !receiveTestValue(t, result) {
 		t.Fatal("child inherited actor authority")
 	}
@@ -448,16 +467,15 @@ func TestSchedulerIdleClearsExecutionOwner(t *testing.T) {
 	actor := &schedulerTestActor{onReceive: func(Context) { done <- struct{}{} }}
 	p := newTestProcessor(sys, actor, 8)
 	p.init()
-	p.send(newContext(p.self(), nil, &message.Subscribe{}, 0, sys))
+	p.send(testEntry(p.self(), nil, &message.Subscribe{}, 0))
 	receiveTestValue(t, done)
 	waitFor(t, func() bool { return schedulerIdle(p) }, "drainer to park")
 	if p.scheduler.executionGate.executionOwnerID.Load() != 0 {
 		t.Fatal("idle actor retained an owner")
 	}
-	// Inspect cleanup without enter overwriting the pointer being checked.
-	<-p.scheduler.executionGate.executionPermit
+	p.scheduler.executionGate.mu.Lock()
 	retained := p.scheduler.executionGate.executingCall != nil
-	p.scheduler.executionGate.executionPermit <- struct{}{}
+	p.scheduler.executionGate.mu.Unlock()
 	if retained {
 		t.Fatal("idle actor retained an execution scope")
 	}
@@ -510,7 +528,7 @@ func TestAskRepeatedWithinOneHandler(t *testing.T) {
 	}}
 	p := newTestProcessor(sys, actor, 8)
 	p.init()
-	p.send(newContext(p.self(), nil, &message.Subscribe{EventName: "outer"}, 0, sys))
+	p.send(testEntry(p.self(), nil, &message.Subscribe{EventName: "outer"}, 0))
 	if err := receiveTestValue(t, done); err != nil {
 		t.Fatal(err)
 	}
@@ -545,7 +563,7 @@ func TestExecutionOwnerRejectsConcurrentCallers(t *testing.T) {
 		})
 	}
 	for range messages {
-		p.send(newContext(p.self(), nil, &message.Subscribe{}, 0, sys))
+		p.send(testEntry(p.self(), nil, &message.Subscribe{}, 0))
 	}
 	callers.Wait()
 	waitFor(t, func() bool { return processed.Load() == messages }, "legitimate calls to finish")
@@ -575,7 +593,7 @@ func TestExecutionOwnerRevokedDuringAskSend(t *testing.T) {
 	}
 	p := newTestProcessor(sys, actor, 8)
 	p.init()
-	p.send(newContext(p.self(), nil, &message.Subscribe{}, 0, sys))
+	p.send(testEntry(p.self(), nil, &message.Subscribe{}, 0))
 	if err := receiveTestValue(t, result); !errors.Is(err, ErrAskInvalidContext) {
 		t.Fatalf("suspended sender retained authority: %v", err)
 	}
@@ -589,8 +607,8 @@ func TestPendingShutdownRacesReplyAndCancel(t *testing.T) {
 	sys := newTestSystem(t)
 	const requests = 256
 	type request struct {
-		id    uint64
-		reply chan proto.Message
+		id     uint64
+		waiter *pendingWaiter
 	}
 	pending := make([]request, requests)
 	for i := range pending {
@@ -607,7 +625,7 @@ func TestPendingShutdownRacesReplyAndCancel(t *testing.T) {
 			case 0:
 				sys.pending.deliverReply(req.id, response)
 			case 1:
-				sys.pending.cancelAsk(req.id)
+				sys.pending.cancelAsk(req.id, req.waiter)
 				// Remaining requests must be woken by shutdown.
 			}
 		})
@@ -617,7 +635,7 @@ func TestPendingShutdownRacesReplyAndCancel(t *testing.T) {
 	workers.Wait()
 	for i, req := range pending {
 		if i%3 != 1 {
-			value := receiveTestValue(t, req.reply)
+			value := receiveTestValue(t, req.waiter.ch)
 			if value != response {
 				err, ok := value.(*message.ErrCode)
 				if !ok || !errors.Is(err, message.CodeSystemStopping) {
@@ -626,8 +644,8 @@ func TestPendingShutdownRacesReplyAndCancel(t *testing.T) {
 			} else if i%3 == 2 {
 				t.Fatal("request without a sender received a normal reply")
 			}
+			sys.pending.cancelAsk(req.id, req.waiter)
 		}
-		sys.pending.cancelAsk(req.id)
 		// A late/duplicate reply after cleanup must be harmless.
 		sys.pending.deliverReply(req.id, response)
 	}

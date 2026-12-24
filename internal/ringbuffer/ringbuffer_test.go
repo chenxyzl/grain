@@ -209,6 +209,39 @@ func TestMPSCNoLossWhenSized(t *testing.T) {
 	}
 }
 
+func TestShrinkAfterBurst(t *testing.T) {
+	rb := New[Item](8, 1024)
+	for i := range 200 {
+		if r := rb.Push(Item{i}); r != PushOK {
+			t.Fatalf("push %d: %v", i, r)
+		}
+	}
+	if rb.Cap() < 200 {
+		t.Fatalf("expected cap >= 200, got %d", rb.Cap())
+	}
+	for i := range 200 {
+		item, ok := rb.Pop()
+		if !ok || item.i != i {
+			t.Fatalf("pop %d: got (%v,%v)", i, item, ok)
+		}
+	}
+	if rb.Cap() != 8 {
+		t.Fatalf("expected cap shrunk back to 8, got %d", rb.Cap())
+	}
+	// Verify queue still works normally after shrink.
+	for i := range 20 {
+		if r := rb.Push(Item{i + 1000}); r != PushOK {
+			t.Fatalf("post-shrink push %d: %v", i, r)
+		}
+	}
+	for i := range 20 {
+		item, ok := rb.Pop()
+		if !ok || item.i != i+1000 {
+			t.Fatalf("post-shrink pop %d: got (%v,%v)", i, item, ok)
+		}
+	}
+}
+
 func BenchmarkPushPop(b *testing.B) {
 	rb := New[Item](1024, 1024)
 	b.ResetTimer()

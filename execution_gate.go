@@ -1,6 +1,7 @@
 package grain
 
 import (
+	"sync"
 	"sync/atomic"
 
 	"github.com/timandy/routine"
@@ -11,19 +12,14 @@ import (
 // Only the permit holder may access executingCall without an identity check.
 type executionGate struct {
 	owner            *processorMailBox
-	executionPermit  chan struct{}
+	mu               sync.Mutex
 	executionOwnerID atomic.Uint64 // zero means no published authority
 	executingCall    *execution
 }
 
-func (g *executionGate) initialize() {
-	g.executionPermit = make(chan struct{}, 1)
-	g.executionPermit <- struct{}{}
-}
-
 // enter acquires permission before publishing the pointer and then its owner.
 func (g *executionGate) enter(call *execution) {
-	<-g.executionPermit
+	g.mu.Lock()
 	g.executingCall = call
 	g.executionOwnerID.Store(call.goroutineID)
 }
@@ -32,7 +28,7 @@ func (g *executionGate) enter(call *execution) {
 func (g *executionGate) leave() {
 	g.executionOwnerID.Store(0)
 	g.executingCall = nil
-	g.executionPermit <- struct{}{}
+	g.mu.Unlock()
 }
 
 // Failed identity checks must NEVER read executingCall: another goroutine may be
@@ -40,9 +36,6 @@ func (g *executionGate) leave() {
 // goroutine, which cannot concurrently release its permission while in this call.
 // This depends on routine.Goid identifying the actual, non-inherited goroutine.
 func (g *executionGate) currentExecution() *execution {
-	if g == nil {
-		return nil
-	}
 	ownerID := g.executionOwnerID.Load()
 	if ownerID == 0 || ownerID != routine.Goid() {
 		return nil

@@ -7,10 +7,10 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/chenxyzl/grain/internal/message"
-	"github.com/chenxyzl/grain/internal/safemap"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -26,11 +26,16 @@ type eventStream struct {
 	provider          eventRegistry
 	nodeId            uint64
 	eventStreamPrefix string
-	eventStreamMaps   *safemap.RWMap[string, *safemap.RWMap[uint64, ActorRef]] //eventName:eventStreamId:nodeId-actorId
-	// sub maps eventName -> actorId -> that subscriber's ref. The ref is STORED rather than rebuilt
-	// per delivery: onPublish used to call newActorRefFromAID for every subscriber on every publish
-	// (110ns and 72B each) to reproduce a value that never changes while the subscription lives.
-	sub map[string]map[string]ActorRef
+
+	// Remote subscriber index: updated exclusively by parseWatchEventStream (local nodeId is
+	// excluded since broadcastPublish delivers locally via x.sub directly). Readers on
+	// PublishGlobal read remoteSnapshot lock-free with zero allocations.
+	remoteMu       sync.Mutex
+	remoteSubs     map[string]map[uint64]*ActorRef
+	remoteSnapshot atomic.Pointer[map[string][]*ActorRef]
+
+	// sub maps eventName -> actorId -> subscriber ref (owned by the actor's serialized Receive).
+	sub map[string]map[string]*ActorRef
 
 	// Async etcd subscription sync state. Kept off the actor's Receive goroutine so slow or
 	// failing etcd RPCs never block PublishLocal/PublishGlobal or overflow the actor's mailbox.
@@ -43,21 +48,24 @@ type eventStream struct {
 }
 
 func newEventStream(nodeId uint64, provider eventRegistry, eventStreamPrefix string, startup context.Context) *eventStream {
-	return &eventStream{
+	es := &eventStream{
 		startup:           startup,
 		initialized:       make(chan error, 1),
 		nodeId:            nodeId,
 		provider:          provider,
 		eventStreamPrefix: eventStreamPrefix,
-		eventStreamMaps:   safemap.NewRWMap[string, *safemap.RWMap[uint64, ActorRef]](),
-		sub:               make(map[string]map[string]ActorRef),
+		remoteSubs:        make(map[string]map[uint64]*ActorRef),
+		sub:               make(map[string]map[string]*ActorRef),
 		desiredRegistered: make(map[string]bool),
 		pendingEventSync:  make(map[string]struct{}),
 		syncNotify:        make(chan struct{}, 1),
 	}
+	empty := make(map[string][]*ActorRef)
+	es.remoteSnapshot.Store(&empty)
+	return es
 }
 
-func (x *eventStream) Started() {
+func (x *eventStream) Started() error {
 	ctx := x.startup
 	x.startup = nil
 	err := errors.New("event stream startup interrupted")
@@ -66,10 +74,10 @@ func (x *eventStream) Started() {
 	}()
 	err = x.watchEventStream(ctx)
 	if err != nil {
-		x.executionGate.owner.poison()
-		return
+		return err
 	}
 	x.startSyncWorker()
+	return nil
 }
 
 func (x *eventStream) PreStop() {
@@ -83,9 +91,9 @@ func (x *eventStream) PreStop() {
 func (x *eventStream) Receive(ctx Context) {
 	switch msg := ctx.Message().(type) {
 	case *message.Subscribe:
-		x.subscribe(ctx, msg)
+		x.subscribe(msg)
 	case *message.Unsubscribe:
-		x.unsubscribe(ctx, msg)
+		x.unsubscribe(msg)
 	case *message.BroadcastPublishProtoWrapper:
 		x.broadcastPublish(ctx, msg.Message)
 	case proto.Message:
@@ -93,17 +101,16 @@ func (x *eventStream) Receive(ctx Context) {
 	}
 }
 
-func (x *eventStream) subscribe(_ Context, msg *message.Subscribe) {
+func (x *eventStream) subscribe(msg *message.Subscribe) {
 	if msg.EventName == "" || msg.GetActorId() == "" {
 		return
 	}
 	subscribers := x.sub[msg.EventName]
 	first := len(subscribers) == 0
 	if subscribers == nil {
-		subscribers = make(map[string]ActorRef)
+		subscribers = make(map[string]*ActorRef)
 		x.sub[msg.EventName] = subscribers
 	}
-	// Update desired state immediately; etcd registration runs asynchronously on the sync worker.
 	subscribers[msg.GetActorId()] = newActorRefFromAID(msg.GetActorId(), x.System())
 	if first {
 		x.enqueueEventSync(msg.EventName, true)
@@ -111,7 +118,7 @@ func (x *eventStream) subscribe(_ Context, msg *message.Subscribe) {
 	x.Logger().Debug("EventStream subscribed", "id", msg.GetActorId(), "eventName", msg.EventName)
 }
 
-func (x *eventStream) unsubscribe(_ Context, msg *message.Unsubscribe) {
+func (x *eventStream) unsubscribe(msg *message.Unsubscribe) {
 	if x.sub[msg.EventName] == nil {
 		return
 	}
@@ -120,11 +127,10 @@ func (x *eventStream) unsubscribe(_ Context, msg *message.Unsubscribe) {
 	}
 	delete(x.sub[msg.EventName], msg.GetActorId())
 	x.Logger().Debug("EventStream unsubscribe", "id", msg.GetActorId(), "eventName", msg.EventName)
-	// last subscriber for this event on this node: drop the etcd registration too
 	if len(x.sub[msg.EventName]) == 0 {
 		delete(x.sub, msg.EventName)
 		x.enqueueEventSync(msg.EventName, false)
-		x.Logger().Debug("EventStream unsubscribe from etcd: ", "eventName", msg.EventName)
+		x.Logger().Debug("EventStream unsubscribe from etcd", "eventName", msg.EventName)
 	}
 }
 
@@ -132,9 +138,8 @@ func (x *eventStream) broadcastPublish(ctx Context, msg proto.Message) {
 	if msg == nil {
 		return
 	}
-	// Deliver to local subscribers directly from x.sub so Subscribe -> PublishGlobal preserves
-	// strict local mailbox ordering without waiting on async etcd registration, and exclude
-	// x.nodeId from remote broadcast targets so Watch echoes never cause duplicate delivery.
+	// Deliver to local subscribers directly from x.sub for strict local mailbox ordering,
+	// then fan out to remote nodes from the lock-free snapshot (which excludes x.nodeId).
 	x.onPublish(ctx, msg)
 	for _, actorRef := range x.getRemoteActorsByEvent(msg) {
 		x.System().tell(actorRef, msg)
@@ -150,7 +155,6 @@ func (x *eventStream) onPublish(_ Context, msg proto.Message) {
 }
 
 func (x *eventStream) watchEventStream(ctx context.Context) error {
-	// initial full load + continuous watch, in the provider so this actor stays etcd-free
 	var err error
 	x.stopWatch, err = x.provider.watchEventStream(ctx, x.eventStreamPrefix, func(op watchOp, key string, val []byte) {
 		if err := x.parseWatchEventStream(op, key, val); err != nil {
@@ -160,7 +164,7 @@ func (x *eventStream) watchEventStream(ctx context.Context) error {
 	return err
 }
 
-func (x *eventStream) parseWatchEventStream(op watchOp, key string, value []byte) (err error) {
+func (x *eventStream) parseWatchEventStream(op watchOp, key string, value []byte) error {
 	suffix, ok := strings.CutPrefix(key, x.eventStreamPrefix)
 	eventName, id, found := strings.Cut(suffix, "/")
 	if !ok || !found || eventName == "" {
@@ -170,44 +174,80 @@ func (x *eventStream) parseWatchEventStream(op watchOp, key string, value []byte
 	if err != nil {
 		return fmt.Errorf("invalid subscription node: %w", err)
 	}
+	// Local node is always served directly from x.sub; ignore self echoes from etcd watch.
+	if nodeId == x.nodeId {
+		return nil
+	}
 	if op == watchDelete {
-		if actors, ok := x.eventStreamMaps.Get(eventName); ok && actors != nil {
-			actors.Delete(nodeId)
+		x.remoteMu.Lock()
+		if nodes, ok := x.remoteSubs[eventName]; ok {
+			if _, existed := nodes[nodeId]; existed {
+				delete(nodes, nodeId)
+				if len(nodes) == 0 {
+					delete(x.remoteSubs, eventName)
+				}
+				x.publishRemoteSnapshotLocked()
+			}
 		}
+		x.remoteMu.Unlock()
 		x.Logger().Debug("event stream key delete, success", "key", key)
 		return nil
 	}
 	actorRef := newActorRefFromAID(string(value), x.System())
-	// newActorRefFromAID never returns nil: a malformed AID yields a ref with empty fields,
-	// so empty kind/name is the only way to detect one.
-	if actorRef.Kind() == "" || actorRef.Name() == "" {
+	if !actorRef.isValid() {
 		return fmt.Errorf("invalid eventStream, unparsable actor id %q, key:%v", string(value), key)
 	}
-	// GetOrCreate, not Get/nil-check/Set: this is the provider's watch goroutine and
-	// registerEventStream is the sync worker's, so a racing Set would drop one per-event map.
-	x.eventStreamMaps.GetOrCreate(eventName, safemap.NewRWMap[uint64, ActorRef]).Set(nodeId, actorRef)
+	// After a fast restart on the same static address, an old nodeId's lease may still point
+	// to our own address; skip it so PublishGlobal does not echo back to local subscribers.
+	if actorRef.ID() == x.Self().ID() || (actorRef.isDirect() && actorRef.directAddress() == x.System().addr) {
+		return nil
+	}
+	x.remoteMu.Lock()
+	nodes := x.remoteSubs[eventName]
+	if nodes == nil {
+		nodes = make(map[uint64]*ActorRef)
+		x.remoteSubs[eventName] = nodes
+	}
+	nodes[nodeId] = actorRef
+	x.publishRemoteSnapshotLocked()
+	x.remoteMu.Unlock()
 	x.Logger().Debug("event stream key add, success", "key", key)
 	return nil
+}
+
+func (x *eventStream) publishRemoteSnapshotLocked() {
+	snap := make(map[string][]*ActorRef, len(x.remoteSubs))
+	for eventName, nodes := range x.remoteSubs {
+		refs := make([]*ActorRef, 0, len(nodes))
+		var seen map[string]struct{}
+		if len(nodes) > 1 {
+			seen = make(map[string]struct{}, len(nodes))
+		}
+		for _, ref := range nodes {
+			if seen != nil {
+				id := ref.ID()
+				if _, dup := seen[id]; dup {
+					continue
+				}
+				seen[id] = struct{}{}
+			}
+			refs = append(refs, ref)
+		}
+		snap[eventName] = refs
+	}
+	x.remoteSnapshot.Store(&snap)
 }
 
 func (x *eventStream) getEventNamePath(eventName string) string {
 	return x.eventStreamPrefix + eventName + "/" + strconv.FormatUint(x.nodeId, 10)
 }
 
-func (x *eventStream) getRemoteActorsByEvent(event proto.Message) []ActorRef {
-	eventName := string(proto.MessageName(event))
-	actors, b := x.eventStreamMaps.Get(eventName)
-	if !b {
+func (x *eventStream) getRemoteActorsByEvent(event proto.Message) []*ActorRef {
+	snap := x.remoteSnapshot.Load()
+	if snap == nil {
 		return nil
 	}
-	var ret []ActorRef
-	actors.Range(func(nodeId uint64, ref ActorRef) bool {
-		if nodeId != x.nodeId {
-			ret = append(ret, ref)
-		}
-		return true
-	})
-	return ret
+	return (*snap)[string(proto.MessageName(event))]
 }
 
 // enqueueEventSync records the latest desired state for event and wakes the background worker.
@@ -268,8 +308,6 @@ func (x *eventStream) syncPendingOnce(ctx context.Context) bool {
 		if wantRegistered {
 			err = x.provider.registerEventStream(ctx, path, x.Self().ID())
 		} else {
-			// A failed Put may have committed before its response was lost. Always
-			// confirm deletion before forgetting the last subscriber's registration.
 			err = x.provider.unregisterEventStream(ctx, path)
 		}
 		if err != nil {
@@ -282,25 +320,15 @@ func (x *eventStream) syncPendingOnce(ctx context.Context) bool {
 		}
 
 		x.syncMu.Lock()
-		matched := x.desiredRegistered[event] == wantRegistered
-		if matched {
+		if x.desiredRegistered[event] == wantRegistered {
 			delete(x.pendingEventSync, event)
 			if !wantRegistered {
 				delete(x.desiredRegistered, event)
 			}
 		} else {
-			// Desired state flipped while the RPC was in flight; re-sync on next pass.
 			hasRemaining = true
 		}
 		x.syncMu.Unlock()
-
-		if matched {
-			if wantRegistered {
-				x.eventStreamMaps.GetOrCreate(event, safemap.NewRWMap[uint64, ActorRef]).Set(x.nodeId, x.Self())
-			} else if actors, ok := x.eventStreamMaps.Get(event); ok {
-				actors.Delete(x.nodeId)
-			}
-		}
 	}
 	return hasRemaining
 }

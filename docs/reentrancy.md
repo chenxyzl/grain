@@ -5,7 +5,7 @@
 actor 使用按需排空的 drainer：有消息时启动，同一个 goroutine 连续执行 Receive，邮箱空后退出。没有独立调度 goroutine、逐消息执行许可事件、恢复队列或 worker 池。
 
 ```text
-普通消息：Pop → 取得执行许可 → Receive → 归还许可 → Pop 下一条
+普通消息：Pop → 取得执行许可 → 连续 Receive（无挂起 Ask 时持锁批处理）→ 归还许可
 Ask：让出许可并首次交接排空职责 → 发送/等回复 → 重新取得许可 → 继续 handler
 ```
 
@@ -18,11 +18,11 @@ Ask：让出许可并首次交接排空职责 → 发送/等回复 → 重新取
 | Mailbox | 消息 FIFO、容量、关闭状态 |
 | Processor | actor 实例，连接 mailbox、scheduler、lifecycle |
 | `mailboxScheduler` | `drainStatus`、`unfinishedCalls`，内嵌执行 gate |
-| `executionGate` | `executionPermit`、`executionOwnerID`、`executingCall`，统一取得/释放执行权与身份校验 |
+| `executionGate` | `sync.Mutex` 执行许可、`executionOwnerID`、`executingCall`，统一取得/释放执行权与身份校验 |
 | `actorLifecycleState` | `lifecycleState`、`stopRequested`、`clusterRegistrationOwned` |
-| drainer 私有 `execution` | `callKind`、`drainOwnershipTransferred`、执行作用域 |
-| Context | 消息、sender、target、Reply/Forward |
-| 系统 pending | 请求 ID → 回复等待对象，关闭后的注册禁令 |
+| drainer 私有 `execution` | `callKind`、`drainOwnershipTransferred`、执行作用域（通过 `sync.Pool` 复用） |
+| Context | 值类型（按值传入 `Receive` 栈帧，同步 0 分配；可按值跨协程延迟 `Reply`/`ReplyError`/`Forward`，但 `Message()` 共享原 proto 对象，异步协程不得无同步访问 Actor 状态或调用 `BaseActor.Ask`；本地 Ask 的 `Sender()` 按需构造 `*ActorRef`，按 `ID()` 比较） |
+| 系统 pending | 32 分片请求 ID → 池化回复等待对象，分片内关闭禁令与唤醒 |
 
 scheduler 是负责调度的方法和状态集合，不是单独运行的协程。
 `drainStatus` 为 idle/running/stopped，表示排空职责；不能据此判断是否还有挂起 handler。
@@ -34,7 +34,7 @@ scheduler 是负责调度的方法和状态集合，不是单独运行的协程�
 
 1. BaseActor 检查当前 goroutine 属于这个 actor 的普通 handler。
 2. 注册回复等待对象。关闭系统后不再允许新注册。
-3. 暂停 actor 执行作用域。第一次 Ask 将 `drainOwnershipTransferred` 置为 true，启动后继 drainer，后继继承 running 排空职责；然后归还 `executionPermit`。
+3. 暂停 actor 执行作用域。第一次 Ask 将 `drainOwnershipTransferred` 置为 true，启动后继 drainer，后继继承 running 排空职责；然后归还执行许可（`executionGate.leave()`）。
 4. 发送请求并等待回复、错误或超时。回复直接进入 pending，不排业务 mailbox。
 5. 无论成功、失败还是 panic，先清理 pending，再重新取得执行许可并恢复作用域。
 6. 原 handler 完成后退出自己的 drainer，不再取下一条消息；后继负责继续排空和停车。
@@ -60,11 +60,11 @@ drainer 的退出清理使用 defer。handler 调用 runtime.Goexit 时，也会
 
 初始化消息在 processor 发布前入队，所以业务消息不能越过 Started。Started 每个 actor 实例执行一次，drainer 的反复启动不会重新初始化 actor。
 
-Started 失败时不调用 PreStop，但已取得的集群注册仍清理。停止前关闭 mailbox 入队，PreStop 期间新消息立即进入 stopped 死信路径；关闭竞争中已经入队的消息也会被清理并报告死信。
+Started 正常返回 `nil` 后才配对执行 PreStop；Started 返回非 nil error 或 panic 时跳过 PreStop，并清理已取得的集群注册。停止前关闭 mailbox 入队，PreStop 期间新消息立即进入 stopped 死信路径；关闭竞争中已经入队的消息也会被清理并报告死信。
 
 Poison 是独立停止门闩，不受 mailbox 满载影响。真正停止时注销 registry，并按本实例是否拥有注册决定集群清理。停止未排空不提前撤销节点 lease 的现有保护保留。
 
-系统 pending 注册持 `pendingRegistrationMu.RLock` 直到并发安全的 pending 表完成写入，允许多个 Ask 并行注册。shutdown 持同一把 RWMutex 的写锁关闭新 Ask 并快照已有等待者，随后在锁外唤醒。回复与取消只使用 pending 表的分片锁，不反向获取注册锁。进入关闭阶段后，SpawnNamed 和新 Ask 返回 `grain.ErrSystemStopping`。
+系统 pending 表采用 32 分片（每分片 64B 缓存行对齐，独立 `sync.Mutex` 与 `closed` 标记），移除全局锁争用：Ask 注册、回复投递（容量 1 channel 的非阻塞发送在分片锁内完成）和取消均仅锁定所属分片；shutdown 逐分片置 `closed = true` 并唤醒存量等待者。由于回复投递与取消在同一分片锁下互斥，已取消的等待对象可安全归还 `sync.Pool` 复用。进入关闭阶段后，SpawnNamed 和新 Ask 返回 `grain.ErrSystemStopping`。
 
 ## 执行身份与使用约束
 

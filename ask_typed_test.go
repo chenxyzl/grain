@@ -2,6 +2,7 @@ package grain
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -19,8 +20,6 @@ type replier struct {
 	reply func() proto.Message
 }
 
-func (a *replier) Started() {}
-func (a *replier) PreStop() {}
 func (a *replier) Receive(ctx Context) {
 	if _, ok := ctx.Message().(*message.Subscribe); ok {
 		ctx.Reply(a.reply())
@@ -63,16 +62,18 @@ func TestAskErrCodeNotSwallowedByInterfaceT(t *testing.T) {
 	}
 }
 
-// Shutdown path: wakePendingAsks pushes poison into waiting channels, so Ask returns at once.
-func TestAskPoisonReplyIsReturnedAsError(t *testing.T) {
-	_, p := newReplierProcessor(t, func() proto.Message { return msgPoison })
+// Framework error sentinels decode back to typed sentinel errors.
+func TestAskFrameworkSentinelReplies(t *testing.T) {
+	_, p := newReplierProcessor(t, func() proto.Message {
+		return message.WithErrCode(message.CodeMailboxOverflow, "mailbox overflow")
+	})
 
 	v, err := Ask[*message.Unsubscribe](context.Background(), p.self(), &message.Subscribe{EventName: "x"})
-	if err == nil {
-		t.Fatalf("a Poison reply must surface as an error, got value=%v err=nil", v)
+	if err == nil || v != nil {
+		t.Fatalf("expected error and nil value, got value=%v err=%v", v, err)
 	}
-	if !strings.Contains(err.Error(), "poison") {
-		t.Errorf("expected a poisoned-reply error, got %q", err.Error())
+	if !strings.Contains(err.Error(), "overflow") {
+		t.Errorf("expected overflow error, got %q", err.Error())
 	}
 }
 
@@ -112,8 +113,8 @@ func TestNoReentryAskNilTarget(t *testing.T) {
 	if err == nil {
 		t.Fatalf("a nil target must be an error, got value=%v", v)
 	}
-	if !strings.Contains(err.Error(), "target is nil") {
-		t.Errorf("expected a nil-target error, got %q", err.Error())
+	if !errors.Is(err, ErrNilTarget) {
+		t.Errorf("expected ErrNilTarget, got %v", err)
 	}
 }
 
@@ -128,8 +129,6 @@ type askOutcome struct {
 	err      error
 }
 
-func (a *selfAskErrActor) Started() {}
-func (a *selfAskErrActor) PreStop() {}
 func (a *selfAskErrActor) Receive(ctx Context) {
 	m, ok := ctx.Message().(*message.Subscribe)
 	if !ok {
@@ -149,7 +148,7 @@ func TestBaseActorAskErrCodeReplyIsReturnedAsError(t *testing.T) {
 	act := &selfAskErrActor{out: make(chan askOutcome, 1)}
 	p := newTestProcessor(sys, act, 8)
 	p.init()
-	p.send(newContext(p.self(), nil, &message.Subscribe{EventName: "go"}, sys.nextSnId(), sys))
+	p.send(testEntry(p.self(), nil, &message.Subscribe{EventName: "go"}, sys.nextSnId()))
 
 	select {
 	case got := <-act.out:

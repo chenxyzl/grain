@@ -102,6 +102,52 @@
 
 ## 2026-12-24 — 去测试侵入重构、代码优雅化与测试/Mock 隔离
 
-- **移除仅服务于测试 mock 的单实现接口与函数钩子**。删除 `process` 接口（[process.go](process.go)）并在注册表、派发、排空、入站及写流中直接使用 `*processorMailBox`，消除 `recvEnvelope` 中不可达的 `proc.(*processorMailBox)` 类型断言与 `phaseOf` 的空指针兼容分支；删除 `context_impl.go` 中的 `messageSender` 接口，直接持有 `*System`，消除 `Reply()` 热路径的 `(*System)` 类型断言；移除 `actorOptions` 中仅测试覆写的 `registerToCluster`/`unRegisterFromCluster` 函数字段及包级可变 `defaultRegisterToCluster`/`defaultUnregisterFromCluster`，收敛为 `(*System).registerClusterActor`/`unregisterClusterActor` 并修正本地 Actor 不再误置 `clusterRegistrationOwned`。
+- **移除仅服务于测试 mock 的单实现接口与函数钩子**。删除 `process` 接口（`process.go`）并在注册表、派发、排空、入站及写流中直接使用 `*processorMailBox`，消除 `recvEnvelope` 中不可达的 `proc.(*processorMailBox)` 类型断言与 `phaseOf` 的空指针兼容分支；删除 `context_impl.go` 中的 `messageSender` 接口，直接持有 `*System`，消除 `Reply()` 热路径的 `(*System)` 类型断言；移除 `actorOptions` 中仅测试覆写的 `registerToCluster`/`unRegisterFromCluster` 函数字段及包级可变 `defaultRegisterToCluster`/`defaultUnregisterFromCluster`，收敛为 `(*System).registerClusterActor`/`unregisterClusterActor` 并修正本地 Actor 不再误置 `clusterRegistrationOwned`。
 - **清理生产源码中的纯测试辅助与半初始化防御代码**。将仅被测试使用的 `stopActors`、`startTimer`、`pendingRequests.has`、`fnv32aTwo`、`eventStream.pendingSyncCount` 移出生产源码；移除 `eventStream.retryInterval` 可变字段改用常量 `eventSyncRetryInterval`，在 `newEventStream` 统一初始化内部 map/channel 与 `startup`/`initialized`；移除 `systemLifecycle`、`System`、`pendingRequests`、`streamWriteActor`、`providerEtcd` 中仅为半初始化测试对象保留的多余 `nil` 防御；移除零尺寸 `addrHash` 包装结构体与 `config.getClusterUrls()` 冗余封装，并扁平化 `tellWithSender` 路由分支。
 - **测试与 Mock 独立目录抽离**。在 [AGENTS.md](AGENTS.md) 中固化 `Test & Mock Isolation` 规则；新增黑盒公开 API 测试目录 `test/`（`package grain_test`）与共享外部接口 mock/工具目录 `internal/testutil/`（生产代码零引用），将白盒测试辅助统一收口至 `testkit_test.go` 并删除零散的 `options_internal_test.go`。纯内部重构，无公开 API 破坏性变更，调用方无需迁移。
+
+## 2026-12-24 — 全量架构评审优化（P0 并发与正确性、P1 零分配热路径、P2 公共 API 优雅化与仓库清理）
+
+本轮以新项目视角执行破坏性优雅化与深度性能优化，包含以下变更：
+
+### 正确性与并发安全（P0）
+- **跨节点转发跳数上限与入站 `direct` 保护**。在 `internal/remote/remote.proto` 的 `Envelope` 增加 `uint32 hops` 字段（上限 `maxForwardHops = 4`），拓扑抖动期超限即中止转发、记录死信并向远端 `Ask` 回复 `ErrForwardHopLimit`；入站 `direct` 消息目标地址非本机时在解包前直接拒绝、记录 WARN 日志并尽力向远端 `Ask` 回错（不再二次转发）。
+- **`providerEtcd` 版本号与节点快照原子绑定**。移除独立的 `localProviderVersion` 原子计数器，改为在 `publishNodesLocked()` 内统一递增版本并一次性原子发布 `nodesSnapshot`，彻底消除批量更新窗口期内 `routingResolver` 读到新版本却拿到旧快照导致的锁空转。
+- **`System.NodeID()` 在 `Draining` 阶段保持可用**。统一与 `Addr()`/`Members()` 一致检查 `servicesAvailable()`，确保 Actor 在 `PreStop()` 中读取 `x.System().NodeID()` 不再返回 `0`。
+- **入站消息校验前置与远端解码失败快速回错**。`recvEnvelope` 在查找消息类型与 `proto.Unmarshal` 前先校验 `target` 非空且合法；遇未注册消息类型或 payload 损坏且 `sender` 为远端回复引用时，尽力通过回程写流立刻向 `Ask` 返回错误，避免干等 `askTimeout`。
+- **写流建连超时、`providerEtcd` 重试上下文透传与排空保底预算**。`streamWriteActor.Started()` 为初始 `Listen` 建连增加上限（`min(shutdownTimeout, 5s)`），避免 TCP 黑洞导致分钟级阻塞；`providerEtcd.loadMembers(ctx)` 与 `createRegistration` 统一透传 `startCtx`；`drainAllActors` 为 `events` 与 `writers` 阶段提供最小保底预算（`min(shutdownTimeout, 2s)`），避免被慢业务 Actor 耗尽共享预算。
+- **其他边界加固**。修复 `RingBuffer` 扩容在极大 `maxCap` 下 `cap*2` 的 `int64` 溢出风险；邮箱关闭后被拒的 `Ask` 映射为哨兵错误 `ErrActorStopped`；补充 `target == nil` / `msg == nil` 的防御校验（返回 `ErrNilTarget` / `ErrNilMessage`）。
+
+### 性能与内存优化（P1）
+- **调度器与执行许可优化**。`executionGate` 用 `sync.Mutex` 替代容量 1 的 `chan struct{}`（每个 Actor 省 96B `hchan`）；`mailboxScheduler` 内嵌可复用默认 `execution` 并结合 `sync.Pool` 消除普通唤醒分配；无挂起 `Ask` 时在 `drain` 循环内持锁批处理连续消息，批量派发（`batch=64`）耗时降低 44%、分配从 66 次降至 1 次。
+- **值类型邮箱与不可变值类型 `Context`**。邮箱改为值类型 `RingBuffer[mailboxEntry]`，并将 `Context` 由单实现接口改为不可变值类型结构体 `grain.Context`（按值传入 `Receive` 栈帧，同步处理 0 分配，异步/延迟回复直接保存或传入子协程天生安全，无需克隆）；普通 `Tell` 不再抢占全局 `System.askId`（仅 `Ask` 分配请求 ID），本地 `Tell` 降至 `0 allocs/op`。
+- **`Ask` 热路径池化**。将容量 1 回复 channel 的非阻塞投递移入 `pendingShard` 锁内，安全引入 `sync.Pool` 复用等待对象，同时移除冗余的 `replyRef` 类型；本地 `Ask` 从 `344 B/op, 7 allocs/op` 降至 `96 B/op, 2 allocs/op`。
+- **`eventStream` 无锁远端订阅快照与零泄漏**。Watch 忽略本机节点并移除 `syncPendingOnce` 对远端表的冗余写入，单写者发布 `atomic.Pointer[map[string][]*ActorRef]` 不可变快照，`PublishGlobal` 实现 0 锁 0 分配，并彻底消除退订后的空 map 泄漏。
+- **路由、写流、邮箱与注册表细化优化**。`streamWriteActor` 严格遵循 gRPC `SendMsg` 消息不可变契约每次分配独立 `Envelope` 与 payload；`streams sync.Map` 提升至 `routingResolver` 使远端 `direct` 发送与集群成员变更解耦；`actorRouteCache` 去锁改无锁 CAS；`RingBuffer` 增加滞回缩容；`processorMailBox` 的空闲钝化字段抽离为按需分配的 `*idleController`，单空闲 Actor 内存由 `928.8 B` 降至 `776.5 B`；`registry` 内联 `maphash.String`。
+
+### 公共 API 优雅化与仓库清理（P2/P3）
+- **`*ActorRef` 具体化**。将封闭接口 `ActorRef` 改为具体指针类型 `*ActorRef`（nil 安全），消除热路径接口虚派发与 typed-nil 陷阱。
+- **`Actor` 生命周期增强**。`Started()` 签名改为 `Started() error`（返回非 nil error 优雅中止激活并跳过 `PreStop()`）；`BaseActor` 提供默认空 `Started() error` 与 `PreStop()`；合并内部 `_init`/`_bindExecutionGate` 为 `_bind`。
+- **`ActorOption` 统一签名**。改为 `type ActorOption func(*actorOptions) error`，移除错误偷渡字段。
+- **节点扩展数据透传 `ctx`、日志关闭器与哨兵错误**。`LookupNodeExtData`/`NodeExtData`/`SetNodeExtData`/`RemoveNodeExtData` 新增首参 `ctx context.Context`；`NewLogger` 返回 `(*slog.Logger, io.Closer)` 避免 lumberjack 文件句柄泄漏；新增哨兵错误 `ErrActorStopped`、`ErrMailboxOverflow`、`ErrRemoteUnreachable`、`ErrForwardHopLimit`、`ErrNilMessage`、`ErrNilTarget`。
+- **代码精简与仓库整理**。删除死代码（`internal/message/event_stream.proto`、`internal/safemap/rwmap.go`、`reply_ref.go`、`actor_wrapper.go`、`CodeOf`、`NewIntC` 及 `remote.proto` 未使用字段）；移除 `tools/` 下 22MB 平台二进制并更新 `Makefile` 使用系统 PATH；修正 `.gitignore` 通配符；将 11 份历史过程评审报告归档至 `docs/archive/`；将 8 个历史回归测试文件整合为 5 个按子系统划分的测试文件并补充 12 项新回归测试。
+
+### 调用方迁移说明
+1. **`ActorRef` 类型**：所有变量、字段、参数、返回值中的 `grain.ActorRef` 替换为 `*grain.ActorRef`（`Spawn`/`SpawnNamed`/`ClusterRef`/`Self()`/`Context.Target()`/`Context.Sender()` 均返回 `*grain.ActorRef`）。
+2. **`Actor.Started()`**：所有实现了 `Started()` 的 Actor 将签名改为 `Started() error`（成功时 `return nil`）；无初始化或清理逻辑的 Actor 可直接删除空的 `Started()`/`PreStop()`，由嵌入的 `BaseActor` 提供默认实现。
+3. **`Context` 改为值类型结构体**：`Receive(ctx grain.Context)` 签名不变，不再需要指针判空或自定义 `Context` 实现；`ctx` 按值传递天生不可变，可直接保存或捕获进子协程做异步回复（同步处理仍在栈上 0 分配）。
+4. **节点扩展数据 API**：`LookupNodeExtData`、`NodeExtData`、`SetNodeExtData`、`RemoveNodeExtData` 需在首位传入 `ctx context.Context`。
+5. **`NewLogger`**：接收第二个返回值 `io.Closer`（`logger, closer := grain.NewLogger(...)`），并在进程退出时调用 `closer.Close()`。
+6. **自定义 `ActorOption`**：若有自定义选项函数，更新签名为 `func(*actorOptions) error`（通常仅使用框架提供的 `With*` 选项无需改动）。
+
+### 复审跟进加固（2026-12-24）
+- **并发与生命周期加固**。`streamWriteActor.Started()` 建连超时改为双端 `CompareAndSwap` 仲裁避免误杀已健康建连的写流；`idleController.isBusy()` 调整检查顺序为 `mailbox.Len() -> drainStatus -> unfinishedCalls` 消除消息交接窗口误钝化；`Started()` 失败路径同步置位 `stopRequested` 且仅在执行 `PreStop` 时切换 `callKind = callStop` 以避免启动 panic 日志误报为 `stop`。
+- **入站与传输安全加固**。`recvEnvelope` 在入站 Ask 回复（`target.isAsk()`）解包失败时直接通过 `pending.deliverReply` 快速唤醒本地等待方，同时拦截发往 `write_stream` 的远端信封及发往 `system`（`event_stream`）的远端控制消息（`Poison`/`Subscribe`/`Unsubscribe`）；`bestEffortRejectRemoteAsk` 改用只读 `routing.lookupStreamRef` 避免泄漏 `streams` 映射；`replyFailure` 在停机期复用 `bestEffortRejectRemoteAsk` 且 `streamWriteActor.deadLetter` 不再向同一失效对端回弹错误；`streamWriteActor.Receive` 移除 `Envelope`/`marshalBuf` 跨次复用，每次 `Send` 分配独立消息以严格遵守 gRPC `SendMsg` 不可变契约（兼容全局 `grpc.EnableTracing`、统计/拦截器与重试）。
+- **集群与边界一致性**。`registerClusterActor` 在发生不确定结果的 `setTxn` RPC 超时且最终失败或被停机打断时执行租约+地址双条件 `removeTxn` 清理潜在孤儿锁；`eventStream` 忽略指向本机静态地址的旧租约回显并对远端快照按 `ActorRef.ID()` 去重，防止固定端口快速重启期间重复投递；`providerEtcd.start` 在 `KeepAlive` 后即解除 `startCtx -> cancelClient` 绑定并在回滚 defer 内先 `detach()` 再撤销租约；`providerEtcd.applyMemberLocked` 改为严格前缀 `strings.CutPrefix` 校验；`BaseActor.ScheduleOnce`/`ScheduleRepeated` 将 `errTimerClosed` 映射为 `ErrActorStopped`；`ctx.Reply(nil)` 统一拦截且 `ctx.Forward(nil)` 返回 `ErrNilTarget`（新增 `CodeNilTarget`）；`WithGRPCAdvertiseAddr` 与 `parseCache` 补充拒绝 `/`、`@`；`RingBuffer.Pop` 在已关闭且排空时直接释放底层数组；移除 `newContext`/`tellWithSender`/`resolveClusterAddress`/`requestContext` 等测试专属或死代码残留。无新增破坏性变更，调用方无需迁移。
+
+### 63 位有符号兼容 UUID 调整（2026-12-24）
+- **UUID 改为 63 位有效位（最高位恒为 0 符号位）**。将 `internal/uuid` 位布局由 `42 位时间戳 | 10 位节点(0..1023) | 12 位序列号` 调整为 `1 位符号位(0) | 42 位时间戳(139.4 年) | 9 位节点(0..511，集群可用 1..511) | 12 位序列号(4096/ms)`，`AskStartID()` 同样保持在 63 位以内。生成的 ID 与 `MsgSnId` 恒满足 `<= math.MaxInt64`，直接兼容仅支持有符号 64 位整型的 MongoDB、GDScript、Java、SQL `BIGINT` 等下游系统。若集群规模超过 511 个节点需评估扩展方案；历史持久化 ID 因 `nodeBits` 从 10 降至 9 导致 `timeShift` 从 22 变为 21，跨版本解析旧 ID 需注意位偏移变化。
+
+### 首次远程 Ask 解码快速回错与 `Context` 契约收敛（2026-12-24）
+- **首次跨节点 Ask 解码失败可能等到超时**。`recvEnvelope` 在消息类型未注册或 `proto.Unmarshal` 失败时原先一律调用 `bestEffortRejectRemoteAsk`（仅复用已有反向写流），若目标节点此前从未向请求方发过消息则错误回复被丢弃，请求方只能等到 `ErrAskTimeout`。现在统一收敛至 `handleDecodeFailure`：本地回复端点（`target.isAsk()`）直接唤醒本地等待者；正常运行且发送方属于当前集群已知成员时复用 `replyFailure` 按需建立反向写流立即回错；停机期或非集群成员地址仍沿用 `bestEffortRejectRemoteAsk`，避免停机建流、二次死信或陌生地址污染路由表。新增基于真实 gRPC 传输的双节点回归测试覆盖首次通信、已有返程流、响应解码失败、非成员地址与停机场景。
+- **`Context` 并发语义说明收敛与测试去抖**。在 `context.go`、`iactor.go`、`README.md`、`README_ZH.md`、`docs/reentrancy.md` 中明确：`Context` 可按值跨协程延迟回复，但 `Message()` 仍共享底层 `proto.Message`（并发修改前需 `proto.Clone`）、异步协程不得无同步访问 Actor 状态或调用 `BaseActor.Ask`/`AskContext`，以及本地 Ask 的 `Sender()` 每次可能构造新 `*ActorRef`（逻辑比较用 `ID()`）；消除 `TestContextValueSurvivesAfterReceive` 对 `time.Sleep` 的依赖改为确定性 channel 握手。无破坏性 API 变更，调用方无需迁移。
