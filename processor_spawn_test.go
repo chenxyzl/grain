@@ -15,7 +15,7 @@ func TestProcessorSpawnPoliciesShareCreationReservation(t *testing.T) {
 		builds.Add(1)
 		return &schedulerTestActor{onStart: func() { starts.Add(1) }}
 	}, withOptsDirectSelf("shared-spawn", sys.addr, sys))
-	results := make(chan process, 64)
+	results := make(chan *processorMailBox, 64)
 	failures := make(chan error, 64)
 	start := make(chan struct{})
 	var workers sync.WaitGroup
@@ -77,7 +77,7 @@ func TestProcessorCreationOfDifferentIDsRunsConcurrently(t *testing.T) {
 	release := make(chan struct{})
 	unblock := sync.OnceFunc(func() { close(release) })
 	t.Cleanup(unblock)
-	results := make(chan process, 2)
+	results := make(chan *processorMailBox, 2)
 	for _, id := range []string{"independent-a", "independent-b"} {
 		opts := newOpts(func() Actor { entered <- struct{}{}; <-release; return &schedulerTestActor{} }, withOptsDirectSelf(id, sys.addr, sys))
 		go func() { proc, _ := getOrSpawnProcessor(sys, opts); results <- proc }()
@@ -107,7 +107,7 @@ func TestProcessorCreationFailureReleasesReservation(t *testing.T) {
 				t.Fatal("failed producer published a processor")
 			}
 			opts.producer = func() Actor { return &schedulerTestActor{} }
-			result := make(chan process, 1)
+			result := make(chan *processorMailBox, 1)
 			go func() { proc, _ := getOrSpawnProcessor(sys, opts); result <- proc }()
 			receiveTestValue(t, result).poison()
 			creator := &sys.processorCreation
@@ -121,23 +121,17 @@ func TestProcessorCreationFailureReleasesReservation(t *testing.T) {
 	}
 }
 
-type registrationProbe struct {
-	stubProc
-	starts int
-}
-
-func (p *registrationProbe) init() { p.starts++ }
 func TestRegistryOnlyPublishesAndRemovesExpectedInstance(t *testing.T) {
 	reg := newRegistry()
 	ref := newClusterActorRef("player", "registry-only", nil)
-	first := &registrationProbe{stubProc: stubProc{ref: ref}}
-	second := &registrationProbe{stubProc: stubProc{ref: ref}}
+	first := newStubProcessor(ref)
+	second := newStubProcessor(ref)
 	actual, inserted := reg.register(ref.ID(), first)
-	if actual != first || !inserted || first.starts != 0 {
+	if actual != first || !inserted || first.scheduler.drainStatus.Load() != int32(drainIdle) {
 		t.Fatal("register must publish without starting")
 	}
 	actual, inserted = reg.register(ref.ID(), second)
-	if actual != first || inserted || second.starts != 0 {
+	if actual != first || inserted || second.scheduler.drainStatus.Load() != int32(drainIdle) {
 		t.Fatal("register replaced or started a duplicate")
 	}
 	reg.remove(ref.ID(), first)
@@ -160,7 +154,7 @@ func TestOnDemandCreationCannotPublishAfterShutdown(t *testing.T) {
 		<-release
 		return &schedulerTestActor{onStart: func() { starts.Add(1) }}
 	}, withOptsDirectSelf("late-on-demand", sys.addr, sys))
-	result := make(chan process, 1)
+	result := make(chan *processorMailBox, 1)
 	go func() { proc, _ := getOrSpawnProcessor(sys, opts); result <- proc }()
 	receiveTestValue(t, entered)
 	if !sys.stopActors() {

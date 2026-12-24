@@ -8,14 +8,6 @@ import (
 	"testing"
 )
 
-// setPhase is test-only; production transitions must go through beginStart,
-// commitStart, beginShutdown, and finishStop.
-func (l *systemLifecycle) setPhase(next systemPhase) {
-	l.mu.Lock()
-	l.setPhaseLocked(next)
-	l.mu.Unlock()
-}
-
 func isClosed(ch <-chan struct{}) bool {
 	select {
 	case <-ch:

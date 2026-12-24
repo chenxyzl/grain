@@ -11,23 +11,17 @@ const (
 	writers      drainPhase = "writers"
 )
 
-func phaseOf(v process) drainPhase {
+func phaseOf(v *processorMailBox) drainPhase {
 	switch v.self().Kind() {
 	case defaultWriteStreamKind:
 		return writers
 	case defaultSystemKind:
 		return events
 	}
-	if o := v.opts(); o != nil && !o.poisonFirstOnQuit {
+	if !v.poisonFirstOnQuit {
 		return lateBusiness
 	}
 	return business
-}
-
-// stopActors reports whether every phase drained within its budget.
-func (x *System) stopActors() bool {
-	_, allDrained := x.drainAllActors()
-	return allDrained
 }
 
 // drainAllActors returns (businessDrained, allDrained).
@@ -44,8 +38,8 @@ func (x *System) drainAllActors() (businessDrained bool, allDrained bool) {
 	x.timers.stop()
 	// wake Asks blocked on a reply so shutdown doesn't wait out askTimeout
 	x.pending.wakePendingAsks()
-	groups := make(map[drainPhase][]process, 4)
-	x.registry.rangeIt(func(_ string, p process) {
+	groups := make(map[drainPhase][]*processorMailBox, 4)
+	x.registry.rangeIt(func(_ string, p *processorMailBox) {
 		group := phaseOf(p)
 		groups[group] = append(groups[group], p)
 	})
@@ -76,7 +70,7 @@ func (x *System) drainAllActors() (businessDrained bool, allDrained bool) {
 	return businessDrained, allDrained
 }
 
-func (x *System) drainPhase(phase drainPhase, group []process, deadline time.Time) bool {
+func (x *System) drainPhase(phase drainPhase, group []*processorMailBox, deadline time.Time) bool {
 	if len(group) == 0 {
 		return true
 	}

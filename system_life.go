@@ -72,10 +72,10 @@ func (l *systemLifecycle) setPhaseLocked(next systemPhase) {
 		panic(fmt.Sprintf("grain: invalid lifecycle phase transition %d -> %d", prev, next))
 	}
 	l.phase.Store(uint32(next))
-	if !prev.isStopping() && next.isStopping() && l.stopping != nil {
+	if !prev.isStopping() && next.isStopping() {
 		close(l.stopping)
 	}
-	if next == systemStopped && l.done != nil {
+	if next == systemStopped {
 		close(l.done)
 	}
 }
@@ -241,9 +241,7 @@ func (x *System) initRuntime(ctx context.Context, nodeID uint64) error {
 	x.ids = ids
 	x.askId = ids.AskStartID()
 	x.logger.Store(x.Logger().With("node", nodeID))
-	stream := newEventStream(nodeID, x.clusterProvider, x.config.getEventStreamWatchPath())
-	stream.startup = ctx
-	stream.initialized = make(chan error, 1)
+	stream := newEventStream(nodeID, x.clusterProvider, x.config.getEventStreamWatchPath(), ctx)
 	ref, err := x.spawnNamed(func() Actor {
 		return stream
 	}, eventStreamWatchName, withBuiltinKind(defaultSystemKind), WithStopFirst(false))
@@ -287,7 +285,7 @@ func (x *System) cleanup(cause error, providerStarted bool) {
 	if !allDrained {
 		cause = errors.Join(cause, ErrDrainTimeout)
 	}
-	if providerStarted && x.clusterProvider != nil {
+	if providerStarted {
 		x.clusterProvider.stop(businessDrained)
 	}
 	if x.rpcService != nil {

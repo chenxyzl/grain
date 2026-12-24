@@ -110,18 +110,6 @@ func TestPoisonAddressedToSelfStillStops(t *testing.T) {
 	t.Fatal("actor did not stop on a Poison addressed to itself")
 }
 
-// leaseRecorder captures the revokeLease decision WaitStopSignal hands the cluster provider.
-type leaseRecorder struct {
-	fakeProvider
-	stopped atomic.Bool
-	revoked atomic.Bool
-}
-
-func (f *leaseRecorder) stop(revokeLease bool) {
-	f.revoked.Store(revokeLease)
-	f.stopped.Store(true)
-}
-
 // wedgedActor never returns from Receive, so it can never be drained.
 type wedgedActor struct {
 	BaseActor
@@ -315,7 +303,8 @@ func TestStreamWriteWithNoStreamDeadLetters(t *testing.T) {
 
 	peer := "10.255.255.1:59999"
 	wsRef := newDirectActorRef(defaultWriteStreamKind, peer, sys.addr, sys)
-	w := &streamWriteActor{address: peer} // Started() never ran: conn/remote nil
+	w := newStreamWriterActor(peer, nil, nil) // Started() never ran: conn/remote nil
+	defer w.interrupt()
 	w._init(wsRef)
 
 	target := newDirectActorRef("player", "g1", peer, sys)

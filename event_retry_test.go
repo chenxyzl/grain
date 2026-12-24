@@ -36,11 +36,11 @@ func (p *retryEventProvider) unregisterEventStream(ctx context.Context, key stri
 }
 
 func TestEventRegistrationRetriesWithoutAnotherSubscribe(t *testing.T) {
+	t.Parallel()
 	sys := newTestSystem(t)
 	sys.logger.Store(discardLogger())
 	provider := &retryEventProvider{}
-	es := newEventStream(1, provider, sys.config.getEventStreamWatchPath())
-	es.retryInterval = 20 * time.Millisecond
+	es := newEventStream(1, provider, sys.config.getEventStreamWatchPath(), t.Context())
 	ref, err := sys.SpawnNamed(func() Actor { return es }, "events")
 	if err != nil {
 		t.Fatal(err)
@@ -67,7 +67,7 @@ func TestEventRetryUsesCurrentSubscriptionState(t *testing.T) {
 	sys := newTestSystem(t)
 	sys.logger.Store(discardLogger())
 	provider := &retryEventProvider{}
-	es := newEventStream(1, provider, sys.config.getEventStreamWatchPath())
+	es := newEventStream(1, provider, sys.config.getEventStreamWatchPath(), t.Context())
 	proc := buildProcessor(sys, newOpts(func() Actor { return es }, withOptsDirectSelf("events", sys.addr, sys)))
 	sys.registry.register(proc.self().ID(), proc)
 	// Run transitions synchronously without starting the background worker.
@@ -123,14 +123,14 @@ func (p *blockedRetryProvider) registerEventStream(ctx context.Context, _ string
 }
 
 func TestSlowEventRetryDoesNotAccumulateAndShutdownStopsRetry(t *testing.T) {
+	t.Parallel()
 	sys := newTestSystem(t)
 	sys.clusterProvider = &leaseRecorder{}
 	sys.logger.Store(discardLogger())
 	provider := &blockedRetryProvider{entered: make(chan struct{}), release: make(chan struct{})}
 	unblock := sync.OnceFunc(func() { close(provider.release) })
 	defer unblock()
-	es := newEventStream(1, provider, sys.config.getEventStreamWatchPath())
-	es.retryInterval = 20 * time.Millisecond
+	es := newEventStream(1, provider, sys.config.getEventStreamWatchPath(), t.Context())
 	ref, err := sys.SpawnNamed(func() Actor { return es }, "slow-retry")
 	if err != nil {
 		t.Fatal(err)
@@ -149,9 +149,9 @@ func TestSlowEventRetryDoesNotAccumulateAndShutdownStopsRetry(t *testing.T) {
 	if got := receiveTestValue(t, seen); got != sub.ID() {
 		t.Fatalf("local publish blocked by slow etcd sync, got %q", got)
 	}
-	// Keep the retry RPC in progress across several retry intervals.
+	// Keep the retry RPC in progress without queuing retry ticks on the actor mailbox.
 	time.Sleep(100 * time.Millisecond)
-	proc := sys.registry.lookup(ref.ID()).(*processorMailBox)
+	proc := sys.registry.lookup(ref.ID())
 	if queued := proc.mailbox.Len(); queued != 0 {
 		t.Fatalf("slow retry accumulated %d messages", queued)
 	}
@@ -195,7 +195,7 @@ func newSerialEventStream(t *testing.T, provider clusterProvider) (*System, *eve
 	t.Helper()
 	sys := newTestSystem(t)
 	sys.logger.Store(discardLogger())
-	es := newEventStream(1, provider, sys.config.getEventStreamWatchPath())
+	es := newEventStream(1, provider, sys.config.getEventStreamWatchPath(), t.Context())
 	proc := buildProcessor(sys, newOpts(func() Actor { return es }, withOptsDirectSelf("serial-events", sys.addr, sys)))
 	sys.registry.register(proc.self().ID(), proc)
 	// Run actor transitions synchronously.

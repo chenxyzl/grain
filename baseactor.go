@@ -9,8 +9,6 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-//var _ Actor = (*BaseActor)(nil)
-
 // BaseActor is embedded by every user actor for Self/System/Logger/Ask and the self-scheduling
 // helpers. Its reference is a named field, not an embedded ActorRef: use x.Self().Tell(m) etc.
 type BaseActor struct {
@@ -24,10 +22,6 @@ type BaseActor struct {
 	logger        atomic.Pointer[slog.Logger]
 	executionGate *executionGate // bound before publication; execution identity stays actor-local
 }
-
-//func (x *BaseActor) Started()             {}
-//func (x *BaseActor) PreStop()             {}
-//func (x *BaseActor) Receive(ctx IContext) {}
 
 func (x *BaseActor) _init(self ActorRef) {
 	x.self = self

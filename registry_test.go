@@ -5,32 +5,20 @@ import (
 	"time"
 )
 
-// stubProc is a minimal process for registry-level tests.
-type stubProc struct {
-	ref      ActorRef
-	poisoned bool
-}
-
-func (s *stubProc) self() ActorRef      { return s.ref }
-func (s *stubProc) opts() *actorOptions { return nil }
-func (s *stubProc) init()               {}
-func (s *stubProc) send(ctx Context)    {}
-func (s *stubProc) poison()             { s.poisoned = true }
-
 // rangeIt's callback must be able to re-enter the registry. The trap: IterCb holds a shard
 // read lock, and RWMutex read locks are not reentrant once a writer is queued, so a
 // same-shard lookup from inside the callback would wedge the shard for everyone.
 func TestRangeItCallbackMayReenterRegistry(t *testing.T) {
 	reg := newRegistry()
 	ref := newClusterActorRef("player", "p1", nil)
-	reg.processes.Set(ref.ID(), &stubProc{ref: ref})
+	reg.processes.Set(ref.ID(), newStubProcessor(ref))
 
 	inCallback := make(chan struct{})
 	writerQueued := make(chan struct{})
 	done := make(chan struct{})
 
 	go func() {
-		reg.rangeIt(func(key string, v process) {
+		reg.rangeIt(func(key string, v *processorMailBox) {
 			close(inCallback)
 			<-writerQueued           // a writer is now queued on this key's shard
 			_ = reg.lookup(ref.ID()) // re-entrant read of the same shard
@@ -58,12 +46,12 @@ func TestRangeItVisitsEverything(t *testing.T) {
 	want := map[string]bool{}
 	for _, name := range []string{"a", "b", "c", "d", "e", "f", "g", "h"} {
 		ref := newClusterActorRef("player", name, nil)
-		reg.processes.Set(ref.ID(), &stubProc{ref: ref})
+		reg.processes.Set(ref.ID(), newStubProcessor(ref))
 		want[ref.ID()] = true
 	}
 
 	got := map[string]int{}
-	reg.rangeIt(func(key string, v process) {
+	reg.rangeIt(func(key string, v *processorMailBox) {
 		got[key]++
 		if v.self().ID() != key {
 			t.Errorf("key %q paired with process for %q", key, v.self().ID())
@@ -79,5 +67,3 @@ func TestRangeItVisitsEverything(t *testing.T) {
 		}
 	}
 }
-
-func (*stubProc) interruptDrain() {}

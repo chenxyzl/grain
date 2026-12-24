@@ -47,11 +47,11 @@ func (c *processorCreator) unlock(id string, slot *processorCreationSlot) {
 
 // spawnNewProcessor reserves the ID before invoking the producer. A duplicate
 // returns ErrNameExists without constructing an unused actor instance.
-func spawnNewProcessor(system *System, opts actorOptions) (process, error) {
+func spawnNewProcessor(system *System, opts actorOptions) (*processorMailBox, error) {
 	return createProcessor(system, opts, false)
 }
 
-func getOrSpawnProcessor(system *System, opts actorOptions) (process, error) {
+func getOrSpawnProcessor(system *System, opts actorOptions) (*processorMailBox, error) {
 	if proc := system.registry.lookup(opts.selfRef.ID()); proc != nil {
 		return proc, nil
 	}
@@ -59,7 +59,7 @@ func getOrSpawnProcessor(system *System, opts actorOptions) (process, error) {
 }
 
 // Serialize construction per ID. Failed construction never reaches the registry.
-func createProcessor(system *System, opts actorOptions, reuse bool) (process, error) {
+func createProcessor(system *System, opts actorOptions, reuse bool) (*processorMailBox, error) {
 	id := opts.selfRef.ID()
 	creator := &system.processorCreation
 	slot := creator.lock(id)

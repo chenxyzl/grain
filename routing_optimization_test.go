@@ -6,7 +6,6 @@ import (
 	"testing"
 
 	"github.com/chenxyzl/grain/internal/message"
-	"google.golang.org/protobuf/proto"
 )
 
 type routingNodeSnapshot struct {
@@ -29,23 +28,6 @@ func (p *changingRoutingProvider) set(version int64, address string) {
 		nodes = []nodeState{{NodeId: uint64(version), Address: address, Kinds: []string{"player"}}}
 	}
 	p.snapshot.Store(&routingNodeSnapshot{version, nodes})
-}
-
-// Captures actual routing decisions without opening a network stream.
-type routingCaptureProcess struct {
-	ref  ActorRef
-	sent chan Context
-}
-
-func (p *routingCaptureProcess) self() ActorRef    { return p.ref }
-func (*routingCaptureProcess) opts() *actorOptions { return nil }
-func (*routingCaptureProcess) init()               {}
-func (*routingCaptureProcess) poison()             {}
-func (p *routingCaptureProcess) send(ctx Context)  { p.sent <- ctx }
-func captureRoute(sys *System, ref ActorRef) *routingCaptureProcess {
-	p := &routingCaptureProcess{ref: ref, sent: make(chan Context, 8)}
-	sys.registry.processes.Set(ref.ID(), p)
-	return p
 }
 
 func TestStreamReferenceCacheFollowsClusterOwnerChanges(t *testing.T) {
@@ -79,7 +61,7 @@ func TestStreamReferenceCacheFollowsClusterOwnerChanges(t *testing.T) {
 	if len(b.sent) != 0 {
 		t.Fatal("local delivery used previous remote stream")
 	}
-	sys.registry.remove(local.ref.ID(), local)
+	sys.registry.remove(local.proc.self().ID(), local.proc)
 	provider.set(4, "")
 	dead := make(chan DeadLetter, 1)
 	sys.config.deadLetterHandler = func(dl DeadLetter) { dead <- dl }
@@ -104,7 +86,7 @@ func TestStreamReferenceCacheResolvesReplacementProcessor(t *testing.T) {
 	target := newDirectActorRef("player", "one", peer, sys)
 	target.Tell(&message.Subscribe{})
 	receiveTestValue(t, old.sent)
-	sys.registry.remove(ref.ID(), old)
+	sys.registry.remove(ref.ID(), old.proc)
 	replacement := captureRoute(sys, newDirectActorRef(defaultWriteStreamKind, peer, sys.addr, sys))
 	target.Tell(&message.Subscribe{})
 	receiveTestValue(t, replacement.sent)
@@ -147,14 +129,6 @@ func TestStreamReferenceCacheConcurrentMembershipChanges(t *testing.T) {
 	}
 }
 
-type replyCaptureSender struct{ got chan Context }
-
-func (s *replyCaptureSender) tell(ref ActorRef, msg proto.Message) {
-	s.tellWithSender(ref, msg, nil, 0)
-}
-func (s *replyCaptureSender) tellWithSender(ref ActorRef, msg proto.Message, sender ActorRef, id uint64) {
-	s.got <- newContext(ref, sender, msg, id, s)
-}
 func TestReplyFastPathPreservesRouting(t *testing.T) {
 	sys := newTestSystem(t)
 	actor := newDirectActorRef("player", "one", sys.addr, sys)
@@ -170,15 +144,6 @@ func TestReplyFastPathPreservesRouting(t *testing.T) {
 		ctx.Reply(response) // duplicate must not fill the completed waiter again
 		if len(waiter) != 0 {
 			t.Fatal("duplicate reply delivered")
-		}
-	})
-	t.Run("custom-sender", func(t *testing.T) {
-		sender := &replyCaptureSender{got: make(chan Context, 1)}
-		ref := newReplyRef(123, sys.addr, sys)
-		newContext(actor, ref, nil, 123, sender).Reply(response)
-		got := receiveTestValue(t, sender.got)
-		if got.Target() != ref || got.Sender() != actor || got.Message() != response || got.MessageID() != 123 {
-			t.Fatal("custom sender bypassed or reply metadata changed")
 		}
 	})
 	t.Run("forwarded-from-other-system", func(t *testing.T) {
@@ -325,5 +290,3 @@ func TestRoutingResolverSharedReferenceDuringMembershipChange(t *testing.T) {
 		t.Fatal("shared route did not converge to final membership")
 	}
 }
-
-func (*routingCaptureProcess) interruptDrain() {}

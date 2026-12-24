@@ -64,7 +64,7 @@ func BenchmarkRegistryGet(b *testing.B) {
 // BenchmarkRingBufferPushPop isolates the mailbox enqueue/dequeue under its mutex.
 func BenchmarkRingBufferPushPop(b *testing.B) {
 	sys, ref, _ := benchSystem(b)
-	proc := sys.registry.lookup(ref.ID()).(*processorMailBox)
+	proc := sys.registry.lookup(ref.ID())
 	ctx := newContext(ref, nil, &message.Unsubscribe{EventName: "x"}, 1, sys)
 	b.ReportAllocs()
 	b.ResetTimer()
@@ -77,7 +77,6 @@ func BenchmarkRingBufferPushPop(b *testing.B) {
 // BenchmarkCalcAddr covers cluster routing: per send-path cache miss, and per actor on every
 // membership change.
 func BenchmarkCalcAddr(b *testing.B) {
-	h := newAddrHash()
 	nodes := make([]nodeState, 0, 20)
 	for i := range 20 {
 		nodes = append(nodes, nodeState{
@@ -89,7 +88,7 @@ func BenchmarkCalcAddr(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for b.Loop() {
-		if h.resolveAddress(nodes, "player", "484024768387878912") == "" {
+		if resolveClusterAddress(nodes, "player", "484024768387878912") == "" {
 			b.Fatal("no owner")
 		}
 	}

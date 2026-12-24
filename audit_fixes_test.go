@@ -16,6 +16,7 @@ import (
 
 	"github.com/chenxyzl/grain/internal/message"
 	"github.com/chenxyzl/grain/internal/remote"
+	"github.com/chenxyzl/grain/internal/testutil"
 	"go.etcd.io/etcd/api/v3/etcdserverpb"
 	"go.etcd.io/etcd/api/v3/mvccpb"
 	clientv3 "go.etcd.io/etcd/client/v3"
@@ -62,8 +63,8 @@ func TestBaseActorAskForeignTargetWakesOnAskerShutdown(t *testing.T) {
 	if sysB.PendingAskCount() != 0 {
 		t.Fatalf("pending ask leaked onto foreign system B: %d", sysB.PendingAskCount())
 	}
-	// Remove the stub capture process before Shutdown so writers drain completes cleanly.
-	sysA.registry.remove(streamRef.ID(), streamProc)
+	// Remove the capture processor before Shutdown so writers drain completes cleanly.
+	sysA.registry.remove(streamRef.ID(), streamProc.proc)
 
 	if err := sysA.Shutdown(t.Context()); err != nil {
 		t.Fatalf("sysA shutdown failed: %v", err)
@@ -182,16 +183,16 @@ func TestReceivePanicRepliesImmediatelyToAsk(t *testing.T) {
 // WithKindName matches a cluster kind never writes to etcd.
 func TestLocalActorWithClusterKindNameSkipsEtcdRegistration(t *testing.T) {
 	prov := newTxnProvider()
-	cfg := nodeCfg("10.0.0.1:5000")
-	localRef := newDirectActorRef("player", "local-1", "10.0.0.1:5000", nil)
+	sys := newClusterLockSystem("10.0.0.1:5000", prov)
+	localRef := newDirectActorRef("player", "local-1", "10.0.0.1:5000", sys)
 
-	if err := defaultRegisterToCluster(prov, cfg, localRef); err != nil {
-		t.Fatalf("unexpected error: %v", err)
+	if acquired, err := sys.registerClusterActor(localRef); err != nil || acquired {
+		t.Fatalf("unexpected result: acquired=%v err=%v", acquired, err)
 	}
 	if len(prov.kv) != 0 {
 		t.Fatalf("local actor registered cluster lock in etcd: %v", prov.kv)
 	}
-	if err := defaultUnregisterFromCluster(prov, cfg, localRef); err != nil {
+	if err := sys.unregisterClusterActor(localRef); err != nil {
 		t.Fatalf("unexpected unregister error: %v", err)
 	}
 }
@@ -244,17 +245,6 @@ func TestRemotePoisonBypassesFullMailbox(t *testing.T) {
 	receiveTestValue(t, stopped)
 }
 
-type failingSendStream struct {
-	remote.Remoting_ListenClient
-	sendCalls atomic.Int32
-}
-
-func (f *failingSendStream) Send(*remote.Envelope) error {
-	f.sendCalls.Add(1)
-	return errors.New("broken pipe")
-}
-func (f *failingSendStream) CloseSend() error { return nil }
-
 // TestStreamWriteSendFailureClearsStateAndFastDeadLetters verifies that after Send fails once,
 // subsequent queued messages go straight to dead letters without retrying Send.
 func TestStreamWriteSendFailureClearsStateAndFastDeadLetters(t *testing.T) {
@@ -264,7 +254,7 @@ func TestStreamWriteSendFailureClearsStateAndFastDeadLetters(t *testing.T) {
 	sys.config.deadLetterHandler = func(DeadLetter) { deadCount.Add(1) }
 
 	w := newStreamWriterActor("127.0.0.1:9999", nil, nil)
-	stream := &failingSendStream{}
+	stream := &testutil.FailingSendStream{Err: errors.New("broken pipe")}
 	opts := newOpts(func() Actor { return w }, withBuiltinKind(defaultWriteStreamKind))
 	opts.selfRef = newDirectActorRef(defaultWriteStreamKind, "127.0.0.1:9999", sys.addr, sys)
 	p := buildProcessor(sys, opts)
@@ -274,7 +264,7 @@ func TestStreamWriteSendFailureClearsStateAndFastDeadLetters(t *testing.T) {
 	for range 5 {
 		w.Receive(newContext(target, nil, &message.Subscribe{}, sys.nextSnId(), sys))
 	}
-	if got := stream.sendCalls.Load(); got != 1 {
+	if got := stream.Sends.Load(); got != 1 {
 		t.Fatalf("Send called %d times after failure, want 1", got)
 	}
 	if got := deadCount.Load(); got != 5 {
@@ -390,19 +380,19 @@ func TestActorIdleTimeoutPassivatesAndResetsOnActivity(t *testing.T) {
 // TestMemberWatchRecoversAndReplacesDepartedMembers verifies batch watch application,
 // empty-event skipping, snapshot replacement on recovery, and fatal escalation on failure.
 func TestMemberWatchRecoversAndReplacesDepartedMembers(t *testing.T) {
-	fixture := &watchFixture{
-		snapshots: make(chan *clientv3.GetResponse, 4),
-		channels:  make(chan chan clientv3.WatchResponse, 4),
+	fixture := &testutil.WatchFixture{
+		Snapshots: make(chan *clientv3.GetResponse, 4),
+		Channels:  make(chan chan clientv3.WatchResponse, 4),
 	}
 	// Recovery snapshot drops member 1 and introduces member 2.
-	fixture.snapshots <- &clientv3.GetResponse{
+	fixture.Snapshots <- &clientv3.GetResponse{
 		Header: &etcdserverpb.ResponseHeader{Revision: 10},
 		Kvs: []*mvccpb.KeyValue{
 			{Key: []byte("/test/member/2"), Value: []byte(`{"NodeId":2,"Address":"10.0.0.2:9000","Kinds":["player"]}`)},
 		},
 	}
 	// Second recovery fails.
-	fixture.snapshots <- nil
+	fixture.Snapshots <- nil
 
 	client := clientv3.NewCtxClient(t.Context())
 	client.KV = fixture
@@ -426,7 +416,7 @@ func TestMemberWatchRecoversAndReplacesDepartedMembers(t *testing.T) {
 	if err := p.watchMembers(t.Context(), 1); err != nil {
 		t.Fatal(err)
 	}
-	ch1 := receiveTestValue(t, fixture.channels)
+	ch1 := receiveTestValue(t, fixture.Channels)
 
 	// Empty watch response must not fire clusterMemberChangedListener.
 	ch1 <- clientv3.WatchResponse{}
@@ -441,7 +431,7 @@ func TestMemberWatchRecoversAndReplacesDepartedMembers(t *testing.T) {
 
 	// Simulate watch drop: must recover by reloading snapshot (removing departed members 1,3,4).
 	close(ch1)
-	ch2 := receiveTestValue(t, fixture.channels)
+	ch2 := receiveTestValue(t, fixture.Channels)
 	waitFor(t, func() bool { return changedCount.Load() == 2 }, "recovery member change listener")
 	nodes, _ := p.nodeSnapshot()
 	if len(nodes) != 1 || nodes[0].NodeId != 2 {

@@ -65,14 +65,6 @@ func (g *timerGroup) stop() {
 	g.mu.Unlock()
 }
 
-func startTimer(initial, interval time.Duration, fn func()) context.CancelFunc {
-	if interval <= 0 {
-		panic(ErrInvalidInterval)
-	}
-	cancel, _ := new(timerGroup).schedule(initial, interval, fn)
-	return cancel
-}
-
 var errTimerClosed = errors.New("grain: timer owner stopped")
 var ErrInvalidInterval = errors.New("grain: schedule interval must be positive")
 

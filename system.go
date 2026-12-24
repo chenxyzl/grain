@@ -20,7 +20,6 @@ type System struct {
 	rpcService      *remote.RpcService
 	clusterProvider clusterProvider
 	timers          timerGroup
-	addrHash        *addrHash
 
 	ids       *uuid.UUID
 	lifecycle systemLifecycle
@@ -76,8 +75,6 @@ func newSystem(cfg *config) *System {
 	}
 	sys.registry = newRegistry()
 	sys.clusterProvider = &providerEtcd{}
-
-	sys.addrHash = newAddrHash()
 	sys.pending.init()
 	return sys
 }
@@ -109,7 +106,7 @@ func (x *System) Addr() string {
 
 // Members returns a copy of the currently known cluster members.
 func (x *System) Members() []NodeInfo {
-	if !x.lifecycle.current().servicesAvailable() || x.clusterProvider == nil {
+	if !x.lifecycle.current().servicesAvailable() {
 		return nil
 	}
 	nodes, _ := x.clusterProvider.nodeSnapshot()

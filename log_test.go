@@ -8,11 +8,6 @@ import (
 	"testing"
 )
 
-// newBufLogger writes plain text into buf, tagged so a test can tell the loggers apart.
-func newBufLogger(buf *bytes.Buffer, tag string) *slog.Logger {
-	return slog.New(slog.NewTextHandler(buf, nil)).With("src", tag)
-}
-
 // setDefaultForTest swaps slog's process-wide default and restores it when the test ends.
 func setDefaultForTest(t *testing.T, l *slog.Logger) {
 	t.Helper()

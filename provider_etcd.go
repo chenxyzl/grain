@@ -64,7 +64,7 @@ func (x *providerEtcd) start(startCtx context.Context, fail func(error), cluster
 	defer detach()
 	etcdClient, err := clientv3.New(clientv3.Config{
 		Context:     lifetime,
-		Endpoints:   config.getClusterUrls(),
+		Endpoints:   config.clusterUrls,
 		DialTimeout: config.etcdDialTimeout,
 		TLS:         config.etcdTLS,
 		Username:    config.etcdUsername,
@@ -182,10 +182,7 @@ func (x *providerEtcd) requestContext() (context.Context, context.CancelFunc) {
 }
 
 func (x *providerEtcd) requestContextFrom(parent context.Context) (context.Context, context.CancelFunc) {
-	timeout := defaultEtcdRequestTimeout
-	if x.config != nil && x.config.etcdRequestTimeout > 0 {
-		timeout = x.config.etcdRequestTimeout
-	}
+	timeout := x.config.etcdRequestTimeout
 	if parent == nil {
 		return context.WithTimeout(x.client.Ctx(), timeout)
 	}

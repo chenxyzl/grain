@@ -13,7 +13,6 @@ import (
 )
 
 func BenchmarkCalcPos(b *testing.B) {
-	x := &System{addrHash: newAddrHash()}
 	var clusterNodes []nodeState
 	for i := 0; i < 20; i++ {
 		clusterNodes = append(clusterNodes, nodeState{
@@ -27,12 +26,12 @@ func BenchmarkCalcPos(b *testing.B) {
 	b.ResetTimer()
 	var v string
 	for n := 0; n < b.N; n++ {
-		tmp := x.addrHash.resolveAddress(clusterNodes, "player3", "testname")
+		tmp := resolveClusterAddress(clusterNodes, "player3", "testname")
 		if v == "" {
 			v = tmp
 		}
 		if v != tmp {
-			b.Error("resolveAddress failed", v)
+			b.Error("resolveClusterAddress failed", v)
 		}
 	}
 }

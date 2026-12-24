@@ -32,10 +32,7 @@ type processorMailBox struct {
 	idleClosed bool
 }
 
-var _ process = (*processorMailBox)(nil)
-
-func (p *processorMailBox) self() ActorRef      { return p.selfRef }
-func (p *processorMailBox) opts() *actorOptions { return &p.actorOptions }
+func (p *processorMailBox) self() ActorRef { return p.selfRef }
 
 // Called before publishing the processor. Startup is first in the mailbox, so
 // even a concurrent send before the spawner starts draining cannot overtake Started.

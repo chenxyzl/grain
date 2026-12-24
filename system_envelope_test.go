@@ -7,36 +7,8 @@ import (
 
 	"github.com/chenxyzl/grain/internal/message"
 	"github.com/chenxyzl/grain/internal/remote"
-	"github.com/chenxyzl/grain/internal/uuid"
 	"google.golang.org/protobuf/proto"
 )
-
-// fakeProvider implements only the node-set queries routing needs; the rest panics (nil embed).
-type fakeProvider struct {
-	clusterProvider
-	nodes []nodeState
-}
-
-func (f *fakeProvider) nodeSnapshot() ([]nodeState, int64) { return f.nodes, 1 }
-func (f *fakeProvider) nodesVersion() int64                { return 1 }
-
-// newTestSystem builds a real *System on a fakeProvider: envelope and routing paths, no etcd.
-func newTestSystem(t *testing.T) *System { return newTestSystemTB(t) }
-
-// newTestSystemTB is the testing.TB form, so benchmarks can use it too.
-func newTestSystemTB(t testing.TB) *System {
-	t.Helper()
-	// Spawn's generated names come from the uuid generator, so it must be seeded first
-	ids, _ := uuid.NewUUID(1)
-	sys := newSystem(newConfig("test", "0.0.1", []string{"127.0.0.1:2379"}))
-	sys.addr = "10.10.108.145:50685"
-	sys.ids = ids
-	sys.lifecycle.setPhase(systemRunning)
-	sys.clusterProvider = &fakeProvider{
-		nodes: []nodeState{{NodeId: 1, Address: sys.addr, Kinds: []string{"player"}}},
-	}
-	return sys
-}
 
 // recorder records what its handler observed about the incoming context.
 type recorder struct {

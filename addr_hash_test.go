@@ -70,8 +70,6 @@ func TestFnv32aTwoMatchesStdlib(t *testing.T) {
 // TestCalcAddrMatchesReferenceImplementation: the rewrite must choose the same owner as
 // the old code for every input shape — no candidates, one candidate, many, mixed kinds.
 func TestCalcAddrMatchesReferenceImplementation(t *testing.T) {
-	h := newAddrHash()
-
 	mkNodes := func(n int, kinds func(i int) []string) []nodeState {
 		out := make([]nodeState, 0, n)
 		for i := range n {
@@ -109,7 +107,7 @@ func TestCalcAddrMatchesReferenceImplementation(t *testing.T) {
 		for i := range 2000 {
 			name := strconv.Itoa(i * 104729)
 			want := calcAddrReference(nodes, "player", name)
-			got := h.resolveAddress(nodes, "player", name)
+			got := resolveClusterAddress(nodes, "player", name)
 			if got != want {
 				t.Fatalf("%s: name=%q -> %q, reference -> %q", label, name, got, want)
 			}
@@ -120,7 +118,6 @@ func TestCalcAddrMatchesReferenceImplementation(t *testing.T) {
 // TestCalcAddrIsOrderIndependent: nodeSnapshot returns nodes in random map order, so every
 // node in the cluster must still agree on the owner.
 func TestCalcAddrIsOrderIndependent(t *testing.T) {
-	h := newAddrHash()
 	nodes := make([]nodeState, 0, 12)
 	for i := range 12 {
 		nodes = append(nodes, nodeState{
@@ -132,11 +129,11 @@ func TestCalcAddrIsOrderIndependent(t *testing.T) {
 	shuffled := slices.Clone(nodes)
 	for i := range 500 {
 		name := strconv.Itoa(i * 31337)
-		want := h.resolveAddress(nodes, "player", name)
+		want := resolveClusterAddress(nodes, "player", name)
 		// rotate to get a different ordering without a RNG (Math.random is unavailable
 		// in some sandboxes and determinism is nicer anyway).
 		shuffled = append(shuffled[1:], shuffled[0])
-		if got := h.resolveAddress(shuffled, "player", name); got != want {
+		if got := resolveClusterAddress(shuffled, "player", name); got != want {
 			t.Fatalf("name=%q: order changed the owner (%q vs %q)", name, got, want)
 		}
 	}
@@ -167,7 +164,6 @@ func TestForwardingCannotLoop(t *testing.T) {
 			Kinds:   []string{kind},
 		}
 	}
-	hash := newAddrHash()
 	// deterministic pseudo-random view/key selection: no rand, so a failure reproduces
 	rnd := uint32(2166136261)
 	next := func() uint32 { rnd ^= rnd << 13; rnd ^= rnd >> 17; rnd ^= rnd << 5; return rnd }
@@ -200,7 +196,7 @@ func TestForwardingCannotLoop(t *testing.T) {
 					trial, all[cur].Address, firstHop, hops, name)
 			}
 			seen[cur] = hops
-			owner := hash.resolveAddress(views[cur], kind, name)
+			owner := resolveClusterAddress(views[cur], kind, name)
 			if owner == all[cur].Address {
 				break // this node activates locally: chain ends
 			}
@@ -248,8 +244,7 @@ func TestScoreIsIndependentOfTheMemberView(t *testing.T) {
 					name, target.Address, got, want)
 			}
 			// and the selection over the view must agree with the max score in it
-			hash := newAddrHash()
-			owner := hash.resolveAddress(view, kind, name)
+			owner := resolveClusterAddress(view, kind, name)
 			var bestAddr string
 			var bestScore uint32
 			for _, n := range view {
@@ -286,10 +281,9 @@ func TestOwnershipIsEvenlySpread(t *testing.T) {
 		}
 	}
 
-	hash := newAddrHash()
 	count := make(map[string]int, nodeCount)
 	for k := range keys {
-		count[hash.resolveAddress(nodes, "player", "player/"+strconv.Itoa(k))]++
+		count[resolveClusterAddress(nodes, "player", "player/"+strconv.Itoa(k))]++
 	}
 
 	mean := float64(keys) / float64(nodeCount)
@@ -329,19 +323,18 @@ func TestFmix32MatchesMurmur3(t *testing.T) {
 // An empty Address must never be selected: it is unroutable, and callers read "" as "this kind
 // is hosted nowhere". A member entry can carry one (parseWatch only drops unparseable JSON).
 func TestEmptyAddressIsNeverSelected(t *testing.T) {
-	h := newAddrHash()
 	nodes := []nodeState{
 		{NodeId: 1, Address: "", Kinds: []string{"player"}},
 		{NodeId: 2, Address: "10.0.0.2:5000", Kinds: []string{"player"}},
 	}
 	for i := range 2000 {
-		if got := h.resolveAddress(nodes, "player", strconv.Itoa(i)); got != "10.0.0.2:5000" {
+		if got := resolveClusterAddress(nodes, "player", strconv.Itoa(i)); got != "10.0.0.2:5000" {
 			t.Fatalf("name=%d selected %q; an empty address is unroutable, and returning it "+
 				"reads to callers as \"kind hosted nowhere\"", i, got)
 		}
 	}
 	// and with ONLY an empty-address node there is genuinely no owner
-	if got := h.resolveAddress(nodes[:1], "player", "x"); got != "" {
+	if got := resolveClusterAddress(nodes[:1], "player", "x"); got != "" {
 		t.Errorf("want no owner, got %q", got)
 	}
 }

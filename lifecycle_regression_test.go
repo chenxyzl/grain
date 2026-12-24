@@ -3,37 +3,24 @@ package grain
 import (
 	"context"
 	"errors"
-	"io"
 	"sync"
 	"testing"
 
 	"github.com/chenxyzl/grain/internal/message"
-	"github.com/chenxyzl/grain/internal/remote"
+	"github.com/chenxyzl/grain/internal/testutil"
 )
-
-type delayedStreamEnd struct {
-	remote.Remoting_ListenClient
-	entered chan struct{}
-	release chan struct{}
-}
-
-func (s *delayedStreamEnd) Recv() (*remote.Envelope, error) {
-	close(s.entered)
-	<-s.release
-	return nil, io.EOF
-}
 
 func TestOldStreamCompletionCannotStopReplacement(t *testing.T) {
 	sys := newTestSystem(t)
 	sys.logger.Store(discardLogger())
-	old := &streamWriteActor{}
+	old := newStreamWriterActor("same-stream", nil, nil)
 	opts := newOpts(func() Actor { return old }, withOptsDirectSelf("same-stream", sys.addr, sys))
 	oldProc := buildProcessor(sys, opts)
 	sys.registry.register(opts.selfRef.ID(), oldProc)
-	stream := &delayedStreamEnd{entered: make(chan struct{}), release: make(chan struct{})}
+	stream := &testutil.DelayedStreamEnd{Entered: make(chan struct{}), Release: make(chan struct{})}
 	done := make(chan struct{})
 	go func() { old.watchStream(stream, oldProc); close(done) }()
-	receiveTestValue(t, stream.entered)
+	receiveTestValue(t, stream.Entered)
 	// Finish the old activation before its Recv returns.
 	oldProc.scheduler.drainStatus.Store(int32(drainStopped))
 	sys.registry.remove(opts.selfRef.ID(), oldProc)
@@ -41,9 +28,9 @@ func TestOldStreamCompletionCannotStopReplacement(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	replacement := sys.registry.lookup(ref.ID()).(*processorMailBox)
+	replacement := sys.registry.lookup(ref.ID())
 	defer replacement.poison()
-	close(stream.release)
+	close(stream.Release)
 	receiveTestValue(t, done)
 	if replacement.lifecycle.stopRequested.Load() {
 		t.Fatal("old stream stopped its replacement")

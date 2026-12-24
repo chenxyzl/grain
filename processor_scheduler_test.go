@@ -39,22 +39,11 @@ func (a *schedulerTestActor) PreStop() {
 		a.onStop()
 	}
 }
-func receiveTestValue[T any](t *testing.T, values <-chan T) T {
-	t.Helper()
-	select {
-	case value := <-values:
-		return value
-	case <-time.After(3 * time.Second):
-		t.Fatal("timed out waiting for test event")
-		var zero T
-		return zero
-	}
-}
 
 // Resolve from the immutable message context; the production BaseActor caches
 // this scheduler during binding instead of paying for a registry lookup.
 func currentTestExecution(ctx Context) *execution {
-	p := ctx.Target().ownerSystem().registry.lookup(ctx.Target().ID()).(*processorMailBox)
+	p := ctx.Target().ownerSystem().registry.lookup(ctx.Target().ID())
 	return p.scheduler.executionGate.currentExecution()
 }
 
@@ -187,15 +176,16 @@ func TestExecutionScopeSurvivesProfilerLabels(t *testing.T) {
 
 // A send-path panic after yielding must wait for the inserted handler to finish
 // before any user defer/recover can access actor state.
-type panicDeliveryProcess struct {
-	stubProc
-	deliver func()
+type panicRoutingProvider struct {
+	fakeProvider
+	onResolve func()
 }
 
-func (s *panicDeliveryProcess) send(Context) {
-	s.deliver()
+func (p *panicRoutingProvider) nodesVersion() int64 {
+	p.onResolve()
 	panic("delivery failure")
 }
+
 func TestAskPanicRestoresExecutionBeforeRecover(t *testing.T) {
 	sys := newFakeSys()
 	inserted := make(chan struct{})
@@ -203,9 +193,9 @@ func TestAskPanicRestoresExecutionBeforeRecover(t *testing.T) {
 	recovered := make(chan bool, 1)
 	var actor *schedulerTestActor
 	var p *processorMailBox
-	targetSys := &panicDeliveryProcess{}
-	target := newDirectActorRef("local", "panic-target", "test", sys)
-	sys.registry.register(target.ID(), targetSys)
+	prov := &panicRoutingProvider{}
+	sys.clusterProvider = prov
+	target := newClusterActorRef("player", "panic-target", sys)
 	state := 0
 	actor = &schedulerTestActor{onReceive: func(ctx Context) {
 		switch ctx.Message().(*message.Subscribe).EventName {
@@ -223,7 +213,7 @@ func TestAskPanicRestoresExecutionBeforeRecover(t *testing.T) {
 		}
 	}}
 	p = newTestProcessor(sys, actor, 8)
-	targetSys.deliver = func() {
+	prov.onResolve = func() {
 		p.send(newContext(p.self(), nil, &message.Subscribe{EventName: "inserted"}, 0, sys))
 		<-inserted
 	}
@@ -339,17 +329,21 @@ func TestAskWithAnotherActorsBaseIsRejected(t *testing.T) {
 func TestSchedulerStartedFailureCleansUpOnce(t *testing.T) {
 	for _, goexit := range []bool{false, true} {
 		t.Run(fmt.Sprint(goexit), func(t *testing.T) {
-			sys := newFakeSys()
 			var unregisters, stops, receives atomic.Int32
+			prov := &callbackTxnProvider{
+				onSet:    func(string, string) (bool, error) { return true, nil },
+				onRemove: func(string, string) (bool, error) { unregisters.Add(1); return true, nil },
+			}
+			sys := newClusterLockSystem("test", prov)
+			sys.logger.Store(discardLogger())
 			actor := &schedulerTestActor{onStart: func() {
 				if goexit {
 					runtime.Goexit()
 				}
 				panic("start failed")
 			}, onStop: func() { stops.Add(1) }, onReceive: func(ctx Context) { receives.Add(1) }}
-			opts := newOpts(func() Actor { return actor }, withOptsDirectSelf("start-failure", "test", sys))
-			opts.registerToCluster = func(activationRegistry, *config, ActorRef) error { return nil }
-			opts.unRegisterFromCluster = func(activationRegistry, *config, ActorRef) error { unregisters.Add(1); return nil }
+			ref := newClusterActorRef("player", "start-failure", sys)
+			opts := newOpts(func() Actor { return actor }, withOptsClusterSelf(ref))
 			p := newTestProcessorWithOpts(sys, actor, 8, opts)
 			p.send(newContext(p.self(), nil, &message.Subscribe{}, 0, sys))
 			waitFor(t, func() bool { return p.lifecycleIs(actorStopped) }, "failed Started cleanup")
@@ -364,13 +358,18 @@ func TestSchedulerStartedFailureCleansUpOnce(t *testing.T) {
 func TestSchedulerPreStopFailureCleansUpOnce(t *testing.T) {
 	for _, mode := range []string{"panic", "goexit"} {
 		t.Run(mode, func(t *testing.T) {
-			sys := newFakeSys()
 			started := make(chan struct{})
 			stopping := make(chan struct{})
 			release := make(chan struct{})
 			unblock := sync.OnceFunc(func() { close(release) })
 			t.Cleanup(unblock)
 			var registers, unregisters, stops atomic.Int32
+			prov := &callbackTxnProvider{
+				onSet:    func(string, string) (bool, error) { registers.Add(1); return true, nil },
+				onRemove: func(string, string) (bool, error) { unregisters.Add(1); return true, nil },
+			}
+			sys := newClusterLockSystem("test", prov)
+			sys.logger.Store(discardLogger())
 			actor := &schedulerTestActor{
 				onStart: func() { close(started) },
 				onStop: func() {
@@ -384,9 +383,8 @@ func TestSchedulerPreStopFailureCleansUpOnce(t *testing.T) {
 					panic("PreStop failed")
 				},
 			}
-			opts := newOpts(func() Actor { return actor }, withOptsDirectSelf("stop-failure", "test", sys))
-			opts.registerToCluster = func(activationRegistry, *config, ActorRef) error { registers.Add(1); return nil }
-			opts.unRegisterFromCluster = func(activationRegistry, *config, ActorRef) error { unregisters.Add(1); return nil }
+			ref := newClusterActorRef("player", "stop-failure", sys)
+			opts := newOpts(func() Actor { return actor }, withOptsClusterSelf(ref))
 			p := newTestProcessorWithOpts(sys, actor, 8, opts)
 			p.init()
 			receiveTestValue(t, started)
@@ -562,14 +560,14 @@ func TestExecutionOwnerRevokedDuringAskSend(t *testing.T) {
 	sys := newFakeSys()
 	result := make(chan error, 1)
 	var actor *schedulerTestActor
-	targetSystem := &panicDeliveryProcess{}
-	target := newDirectActorRef("local", "send-callback", "test", sys)
-	sys.registry.register(target.ID(), targetSystem)
+	prov := &panicRoutingProvider{}
+	sys.clusterProvider = prov
+	target := newClusterActorRef("player", "send-callback", sys)
 	actor = &schedulerTestActor{onReceive: func(Context) {
 		defer func() { _ = recover() }()
 		_, _ = actor.Ask[*message.Subscribe](target, &message.Subscribe{})
 	}}
-	targetSystem.deliver = func() {
+	prov.onResolve = func() {
 		// This callback runs on the suspended handler's goroutine, before it resumes.
 		// Its Goid is unchanged, so revoking owner identity is essential.
 		_, err := actor.Ask[*message.Subscribe](actor.Self(), &message.Subscribe{})

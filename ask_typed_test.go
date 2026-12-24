@@ -27,7 +27,7 @@ func (a *replier) Receive(ctx Context) {
 	}
 }
 
-func newReplierProcessor(t *testing.T, reply func() proto.Message) (*System, process) {
+func newReplierProcessor(t *testing.T, reply func() proto.Message) (*System, *processorMailBox) {
 	t.Helper()
 	sys := newFakeSys()
 	p := newTestProcessor(sys, &replier{reply: reply}, 8)

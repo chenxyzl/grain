@@ -12,6 +12,7 @@ import (
 
 	"github.com/chenxyzl/grain/internal/message"
 	"github.com/chenxyzl/grain/internal/remote"
+	"github.com/chenxyzl/grain/internal/testutil"
 	"go.etcd.io/etcd/api/v3/etcdserverpb"
 	"go.etcd.io/etcd/api/v3/mvccpb"
 	clientv3 "go.etcd.io/etcd/client/v3"
@@ -104,37 +105,12 @@ func TestRequiredEventWatchBlocksReadinessAndRollsBack(t *testing.T) {
 	l.Close()
 }
 
-type watchFixture struct {
-	clientv3.KV
-	clientv3.Watcher
-	snapshots chan *clientv3.GetResponse
-	channels  chan chan clientv3.WatchResponse
-}
-
-func (w *watchFixture) Get(ctx context.Context, _ string, _ ...clientv3.OpOption) (*clientv3.GetResponse, error) {
-	select {
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case s := <-w.snapshots:
-		if s == nil {
-			return nil, errors.New("snapshot failed")
-		}
-		return s, nil
-	}
-}
-func (w *watchFixture) Watch(ctx context.Context, _ string, _ ...clientv3.OpOption) clientv3.WatchChan {
-	ch := make(chan clientv3.WatchResponse, 1)
-	ch <- clientv3.WatchResponse{Created: true}
-	w.channels <- ch
-	return ch
-}
-
 func TestEventWatchRecoveryDropsDeletedKeysAndFailsOnSnapshotError(t *testing.T) {
-	fixture := &watchFixture{snapshots: make(chan *clientv3.GetResponse, 3), channels: make(chan chan clientv3.WatchResponse, 2)}
+	fixture := &testutil.WatchFixture{Snapshots: make(chan *clientv3.GetResponse, 3), Channels: make(chan chan clientv3.WatchResponse, 2)}
 	for i, key := range []string{"old", "new"} {
-		fixture.snapshots <- &clientv3.GetResponse{Header: &etcdserverpb.ResponseHeader{Revision: int64(i + 1)}, Kvs: []*mvccpb.KeyValue{{Key: []byte(key)}}}
+		fixture.Snapshots <- &clientv3.GetResponse{Header: &etcdserverpb.ResponseHeader{Revision: int64(i + 1)}, Kvs: []*mvccpb.KeyValue{{Key: []byte(key)}}}
 	}
-	fixture.snapshots <- nil
+	fixture.Snapshots <- nil
 	client := clientv3.NewCtxClient(t.Context())
 	client.KV = fixture
 	client.Watcher = fixture
@@ -146,13 +122,13 @@ func TestEventWatchRecoveryDropsDeletedKeysAndFailsOnSnapshotError(t *testing.T)
 		t.Fatal(err)
 	}
 	defer stop()
-	close(receiveTestValue(t, fixture.channels))
+	close(receiveTestValue(t, fixture.Channels))
 	for _, want := range []string{"0:old", "0:new", "1:old"} {
 		if got := receiveTestValue(t, changes); got != want {
 			t.Fatalf("got %q want %q", got, want)
 		}
 	}
-	close(receiveTestValue(t, fixture.channels))
+	close(receiveTestValue(t, fixture.Channels))
 	select {
 	case err := <-fatal:
 		if !strings.Contains(err.Error(), "snapshot failed") {
@@ -300,7 +276,7 @@ func TestWriterInterruptedAtSharedDeadline(t *testing.T) {
 	// Simulate a drainer stuck inside a transport call.
 	p.scheduler.drainStatus.Store(int32(drainRunning))
 	s.registry.processes.Set(p.self().ID(), p)
-	if s.drainPhase(writers, []process{p}, time.Now()) || w.ctx.Err() == nil {
+	if s.drainPhase(writers, []*processorMailBox{p}, time.Now()) || w.ctx.Err() == nil {
 		t.Fatal("writer outlived shared deadline without cancellation")
 	}
 }

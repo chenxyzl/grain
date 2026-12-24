@@ -52,9 +52,6 @@ func (x *System) registerAsk(snId uint64) chan proto.Message {
 		s.mu.Unlock()
 		return nil
 	}
-	if s.replies == nil {
-		s.replies = make(map[uint64]chan proto.Message)
-	}
 	ch := make(chan proto.Message, 1)
 	s.replies[snId] = ch
 	s.mu.Unlock()
@@ -97,14 +94,6 @@ func (p *pendingRequests) count() int {
 		s.mu.Unlock()
 	}
 	return total
-}
-
-func (p *pendingRequests) has(snId uint64) bool {
-	s := p.shard(snId)
-	s.mu.Lock()
-	_, ok := s.replies[snId]
-	s.mu.Unlock()
-	return ok
 }
 
 // wakePendingAsks closes registration on every shard and collects all active waiters

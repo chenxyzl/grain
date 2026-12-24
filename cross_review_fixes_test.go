@@ -9,8 +9,7 @@ import (
 
 	"github.com/chenxyzl/grain/internal/message"
 	"github.com/chenxyzl/grain/internal/remote"
-	"go.etcd.io/etcd/api/v3/etcdserverpb"
-	"go.etcd.io/etcd/api/v3/mvccpb"
+	"github.com/chenxyzl/grain/internal/testutil"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"google.golang.org/protobuf/proto"
 )
@@ -94,7 +93,7 @@ func TestSubscribeThenPublishGlobalDeliversLocallyEvenWhilePutBlocked(t *testing
 		putEntered: make(chan struct{}),
 		releasePut: make(chan struct{}),
 	}
-	es := newEventStream(1, prov, sys.config.getEventStreamWatchPath())
+	es := newEventStream(1, prov, sys.config.getEventStreamWatchPath(), t.Context())
 	esRef, err := sys.SpawnNamed(func() Actor { return es }, eventStreamWatchName, withBuiltinKind(defaultSystemKind))
 	if err != nil {
 		t.Fatal(err)
@@ -209,8 +208,7 @@ func TestEventStreamStopCancelsBlockedRPCWithoutManualUnblock(t *testing.T) {
 			sys.config.shutdownTimeout = 500 * time.Millisecond
 
 			prov := &ctxOnlyEventProvider{blockDelete: tc.blockDelete, entered: make(chan struct{})}
-			es := newEventStream(1, prov, sys.config.getEventStreamWatchPath())
-			es.retryInterval = 20 * time.Millisecond
+			es := newEventStream(1, prov, sys.config.getEventStreamWatchPath(), t.Context())
 			esRef, err := sys.SpawnNamed(func() Actor { return es }, eventStreamWatchName, withBuiltinKind(defaultSystemKind), WithStopFirst(false))
 			if err != nil {
 				t.Fatal(err)
@@ -263,7 +261,7 @@ func TestIdleTimeoutRefreshesBeforeIdleAndSurvivesSuspendedAsk(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		proc := sys.registry.lookup(ref.ID()).(*processorMailBox)
+		proc := sys.registry.lookup(ref.ID())
 		waitFor(t, func() bool { return proc.idleArmed.Load() }, "idle timer armed after Initialize")
 
 		ref.Tell(&message.Subscribe{})
@@ -312,7 +310,7 @@ func TestIdleTimeoutRefreshesBeforeIdleAndSurvivesSuspendedAsk(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		proc := sys.registry.lookup(ref.ID()).(*processorMailBox)
+		proc := sys.registry.lookup(ref.ID())
 		waitFor(t, func() bool { return proc.idleArmed.Load() }, "idle timer armed before Ask")
 
 		ref.Tell(&message.Subscribe{})
@@ -367,86 +365,11 @@ func TestIdleTimeoutRefreshesBeforeIdleAndSurvivesSuspendedAsk(t *testing.T) {
 	})
 }
 
-// TestAdvertiseAddrPortValidationTable verifies Codex C4 across IPv4, IPv6, DNS, and invalid ports.
-func TestAdvertiseAddrPortValidationTable(t *testing.T) {
-	valid := []string{
-		"127.0.0.1:9000",
-		"203.0.113.10:0",
-		"203.0.113.10:65535",
-		"[::1]:9000",
-		"[2001:db8::1]:0",
-		"node-1.cluster.local:8080",
-	}
-	for _, addr := range valid {
-		if _, err := buildConfig("c", WithGRPCAdvertiseAddr(addr)); err != nil {
-			t.Errorf("WithGRPCAdvertiseAddr(%q) failed unexpectedly: %v", addr, err)
-		}
-	}
-
-	invalid := []string{
-		"",
-		"no-port",
-		"0.0.0.0:9000",
-		"[::]:9000",
-		":9000",
-		"127.0.0.1:",
-		"127.0.0.1:abc",
-		"127.0.0.1:-1",
-		"127.0.0.1:+80",
-		"127.0.0.1:65536",
-		"127.0.0.1:99999",
-		"[2001:db8::1]:abc",
-	}
-	for _, addr := range invalid {
-		if _, err := buildConfig("c", WithGRPCAdvertiseAddr(addr)); err == nil {
-			t.Errorf("WithGRPCAdvertiseAddr(%q) accepted invalid address", addr)
-		}
-	}
-}
-
 // TestRegisterRetryPropagatesUpdatedMemberRevision verifies Claude P2-6:
 // when register() loses an ID race and reloads members, it returns the new snapshot revision.
-type losingThenWinningKV struct {
-	clientv3.KV
-	txnCalls int
-}
-
-type fakeRegisterTxn struct {
-	kv  *losingThenWinningKV
-	ctx context.Context
-}
-
-func (f fakeRegisterTxn) If(...clientv3.Cmp) clientv3.Txn  { return f }
-func (f fakeRegisterTxn) Then(...clientv3.Op) clientv3.Txn { return f }
-func (f fakeRegisterTxn) Else(...clientv3.Op) clientv3.Txn { return f }
-func (f fakeRegisterTxn) Commit() (*clientv3.TxnResponse, error) {
-	f.kv.txnCalls++
-	if f.kv.txnCalls == 1 {
-		return &clientv3.TxnResponse{
-			Succeeded: false,
-			Responses: []*etcdserverpb.ResponseOp{
-				{Response: &etcdserverpb.ResponseOp_ResponseRange{ResponseRange: &etcdserverpb.RangeResponse{}}},
-			},
-		}, nil
-	}
-	return &clientv3.TxnResponse{Succeeded: true}, nil
-}
-
-func (k *losingThenWinningKV) Txn(ctx context.Context) clientv3.Txn {
-	return fakeRegisterTxn{kv: k, ctx: ctx}
-}
-func (k *losingThenWinningKV) Get(context.Context, string, ...clientv3.OpOption) (*clientv3.GetResponse, error) {
-	return &clientv3.GetResponse{
-		Header: &etcdserverpb.ResponseHeader{Revision: 42},
-		Kvs: []*mvccpb.KeyValue{
-			{Key: []byte("/test/member/1"), Value: []byte(`{"NodeId":1,"Address":"10.0.0.1:9000"}`)},
-		},
-	}, nil
-}
-
 func TestRegisterRetryPropagatesUpdatedMemberRevision(t *testing.T) {
 	client := clientv3.NewCtxClient(t.Context())
-	client.KV = &losingThenWinningKV{}
+	client.KV = &testutil.LosingThenWinningKV{}
 	p := &providerEtcd{
 		client:  client,
 		leaseId: 99,

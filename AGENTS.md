@@ -2,7 +2,7 @@
 
 ## Project Structure & Module Organization
 
-The root `grain` package implements actor lifecycle, mailboxes, reentrant requests, scheduling, and cluster routing. `internal/message/` and `internal/remote/` contain protobuf definitions and generated Go code. Utilities live under `internal/`. Tests sit alongside implementation files as `*_test.go`.
+The root `grain` package implements actor lifecycle, mailboxes, reentrant requests, scheduling, and cluster routing. `internal/message/` and `internal/remote/` contain protobuf definitions and generated Go code. Utilities live under `internal/`. Keep test suites, mocks, stubs, and test helpers separated from production framework code in dedicated directories rather than mixing them with framework source files.
 
 `examples/` is a separate Go module linked through `go.work`. Read `README.md`, `README_ZH.md`, and `docs/reentrancy.md` for usage and execution semantics.
 
@@ -24,6 +24,12 @@ Format changed Go files with `gofmt`; use tabs and standard Go naming. Exported 
 ## Testing Guidelines
 
 Use Go's `testing` package with `TestBehavior` and `BenchmarkOperation` names. Add focused regression tests for changed behavior, especially reentry, shutdown, and message delivery. Prefer channels for deterministic coordination. Run race checks for concurrency changes. No fixed coverage threshold is documented; compare benchmark allocations and timing when claiming performance improvements.
+
+### Test & Mock Isolation
+
+- **No test/mock intrusion into framework code**: Never add test-only hooks, replaceable function fields/vars, single-implementation interfaces, unreachable fallback branches/type assertions, test-only helper methods/fields, or nil guards for partially initialized test structs to production source files. Production abstractions must be justified by real runtime or architectural boundaries (such as isolating external I/O or pure-logic separation), not solely by mocking.
+- **Separate directory for tests and mocks**: Place test suites, mocks, stubs, and test utilities in dedicated directories (e.g. a dedicated test/mock package directory) instead of keeping them alongside production framework files. Do not place test-support code in non-test production `.go` files.
+- **Test through real boundaries first**: Prefer black-box tests (`package grain_test`) and real seams over reaching into unexported struct fields or bypassing constructors. If a white-box test is genuinely unavoidable, keep any white-box helper strictly in `*_test.go` and never leak it into production code.
 
 ## Commit & Pull Request Guidelines
 

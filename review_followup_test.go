@@ -61,7 +61,7 @@ func TestSubscriptionKeyBoundary(t *testing.T) {
 	if _, err := NewSystem("team/game", WithEtcdEndpoints("unused")); err == nil {
 		t.Fatal("accepted path")
 	}
-	es := newEventStream(1, nil, "/team/game/event_stream/")
+	es := newEventStream(1, nil, "/team/game/event_stream/", t.Context())
 	s := newFakeSys()
 	es._init(newDirectActorRef(defaultSystemKind, "events", s.addr, s))
 	if err := es.parseWatchEventStream(watchDelete, es.getEventNamePath("test.Event"), nil); err != nil {
@@ -78,7 +78,7 @@ func TestAddressSubscriptionSurvivesReplacement(t *testing.T) {
 	s := newTestSystem(t)
 	defer s.stopActors()
 	provider := &eventStreamProvider{}
-	es := newEventStream(1, provider, s.config.getEventStreamWatchPath())
+	es := newEventStream(1, provider, s.config.getEventStreamWatchPath(), t.Context())
 	ref, err := s.SpawnNamed(func() Actor { return es }, eventStreamWatchName, withBuiltinKind(defaultSystemKind))
 	if err != nil {
 		t.Fatal(err)
@@ -110,18 +110,18 @@ func TestAddressSubscriptionSurvivesReplacement(t *testing.T) {
 
 func TestRemovalNotificationsAcrossPhases(t *testing.T) {
 	r := newRegistry()
-	makeProc := func(name string) *stubProc {
-		p := &stubProc{ref: newDirectActorRef(defaultLocalKind, name, "local", nil)}
+	makeProc := func(name string) *processorMailBox {
+		p := newStubProcessor(newDirectActorRef(defaultLocalKind, name, "local", nil))
 		r.register(p.self().ID(), p)
 		return p
 	}
 	early, late := makeProc("early"), makeProc("late")
 	r.closeRegistration()
-	first := r.waitForRemoval([]process{early})
+	first := r.waitForRemoval([]*processorMailBox{early})
 	if len(r.finishWait(first)) != 1 {
 		t.Fatal("missing timed out process")
 	}
-	second := r.waitForRemoval([]process{early, late})
+	second := r.waitForRemoval([]*processorMailBox{early, late})
 	r.remove(early.self().ID(), early)
 	r.remove(late.self().ID(), early)
 	select {
@@ -131,5 +131,5 @@ func TestRemovalNotificationsAcrossPhases(t *testing.T) {
 	}
 	r.remove(late.self().ID(), late)
 	receiveTestValue(t, second.done)
-	receiveTestValue(t, r.waitForRemoval([]process{late}).done)
+	receiveTestValue(t, r.waitForRemoval([]*processorMailBox{late}).done)
 }

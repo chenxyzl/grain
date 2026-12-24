@@ -4,39 +4,33 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-type messageSender interface {
-	tellWithSender(target ActorRef, msg proto.Message, sender ActorRef, msgSnId uint64)
-}
-
 var _ Context = (*contextImpl)(nil)
 
 type contextImpl struct {
-	target     ActorRef
-	sender     ActorRef
-	msgSnId    uint64
-	message    proto.Message
-	senderFunc messageSender
+	target  ActorRef
+	sender  ActorRef
+	msgSnId uint64
+	message proto.Message
+	system  *System
 }
 
 func (x *contextImpl) Reply(message proto.Message) {
 	// Only a reply owned by this sending system can bypass routing. Cross-system
-	// forwarded requests, remote replies and custom senders retain their normal path.
-	if reply, ok := x.sender.(*replyRef); ok {
-		if sys, ok := x.senderFunc.(*System); ok && reply.system == sys && reply.addr == sys.addr {
-			sys.pending.deliverReply(reply.snId, message)
-			return
-		}
+	// forwarded requests and remote replies retain their normal routing path.
+	if reply, ok := x.sender.(*replyRef); ok && reply.system == x.system && reply.addr == x.system.addr {
+		x.system.pending.deliverReply(reply.snId, message)
+		return
 	}
-	x.senderFunc.tellWithSender(x.Sender(), message, x.Target(), x.msgSnId)
+	x.system.tellWithSender(x.sender, message, x.target, x.msgSnId)
 }
 
-func newContext(target ActorRef, sender ActorRef, message proto.Message, msgSnId uint64, senderFunc messageSender) Context {
+func newContext(target ActorRef, sender ActorRef, message proto.Message, msgSnId uint64, system *System) Context {
 	return &contextImpl{
-		target:     target,
-		sender:     sender,
-		msgSnId:    msgSnId,
-		message:    message,
-		senderFunc: senderFunc,
+		target:  target,
+		sender:  sender,
+		msgSnId: msgSnId,
+		message: message,
+		system:  system,
 	}
 }
 
@@ -63,7 +57,7 @@ func (x *contextImpl) MessageID() uint64 {
 // Forward re-sends this message to target as-is, keeping the original sender and msgSnId so
 // target replies to the original sender. One-shot, not a persistent redirect rule.
 func (x *contextImpl) Forward(target ActorRef) {
-	x.senderFunc.tellWithSender(target, x.message, x.sender, x.msgSnId)
+	x.system.tellWithSender(target, x.message, x.sender, x.msgSnId)
 }
 
 func (x *contextImpl) ReplyError(err error) {

@@ -68,14 +68,9 @@ func (x *System) recvEnvelope(envelope *remote.Envelope) {
 			} else if route := x.routing.resolve(x, sender); route.stream != nil {
 				if proc := x.registry.lookup(route.stream.ID()); proc != nil {
 					rejection := newContext(sender, nil, message.WithErrCode(message.CodeSystemStopping, "actor system is stopping"), x.nextSnId(), x)
-					// Use enqueue on real write-stream mailboxes so a closed or full stream
-					// silently drops this best-effort rejection instead of emitting a second
-					// dead letter for the framework's own error reply.
-					if mb, ok := proc.(*processorMailBox); ok {
-						mb.enqueue(rejection)
-					} else {
-						proc.send(rejection)
-					}
+					// Use enqueue so a closed or full return stream silently drops this
+					// best-effort rejection instead of emitting a second dead letter.
+					proc.enqueue(rejection)
 				}
 			}
 		}

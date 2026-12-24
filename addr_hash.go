@@ -4,12 +4,6 @@ import (
 	"slices"
 )
 
-type addrHash struct{}
-
-func newAddrHash() *addrHash {
-	return &addrHash{}
-}
-
 // FNV-1a 32-bit constants, matching hash/fnv's New32a.
 const (
 	fnvOffsetBasis32 uint32 = 2166136261
@@ -31,11 +25,6 @@ func fnv32aAdd(h uint32, s string) uint32 {
 	return h
 }
 
-// fnv32aTwo names the whole-input hash; the hot path uses the split form above.
-func fnv32aTwo(a, b string) uint32 {
-	return fnv32aAdd(fnv32aStart(a), b)
-}
-
 // fmix32 is murmur3's finalizer. Rendezvous takes the argmax, so it needs well-mixed high
 // bits, and FNV-1a's are weak and correlated across inputs sharing a prefix — which every
 // candidate is, differing only in the address after the same name. Worst node over 1M keys:
@@ -51,8 +40,8 @@ func fmix32(h uint32) uint32 {
 
 // resolveAddressFromAddrs picks the owning address among pre-filtered candidate addresses
 // (all non-empty and hosting the target kind). Same rendezvous score and tie-break as
-// resolveAddress, avoiding per-call slices.Contains and 80B nodeState scans.
-func (x *addrHash) resolveAddressFromAddrs(addrs []string, name string) string {
+// resolveClusterAddress, avoiding per-call slices.Contains and 80B nodeState scans.
+func resolveAddressFromAddrs(addrs []string, name string) string {
 	if len(addrs) == 0 {
 		return ""
 	}
@@ -69,10 +58,10 @@ func (x *addrHash) resolveAddressFromAddrs(addrs []string, name string) string {
 	return maxAddr
 }
 
-// resolveAddress picks the node owning (kind, name) by rendezvous hashing: highest
+// resolveClusterAddress picks the node owning (kind, name) by rendezvous hashing: highest
 // fmix32(fnv32a(name+address)) wins, so a membership change only moves the departed node's
 // keys. Single pass, zero allocation.
-func (x *addrHash) resolveAddress(clusterNodes []nodeState, kind string, name string) string {
+func resolveClusterAddress(clusterNodes []nodeState, kind string, name string) string {
 	// hashed once and resumed per candidate: exact same result, half the bytes hashed
 	nameHash := fnv32aStart(name)
 	var maxScore uint32

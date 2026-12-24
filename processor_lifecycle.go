@@ -33,13 +33,12 @@ func (l *actorLifecycleState) start(call *execution) {
 			l.stop(call)
 		}
 	}()
-	if p.registerToCluster != nil {
-		if err := p.registerToCluster(p.system.clusterProvider, p.system.config, p.self()); err != nil {
-			p.system.Logger().Error("register to cluster failed, stop self", "id", p.self(), "err", err)
-			return
-		}
-		l.clusterRegistrationOwned = true
+	acquired, err := p.system.registerClusterActor(p.self())
+	if err != nil {
+		p.system.Logger().Error("register to cluster failed, stop self", "id", p.self(), "err", err)
+		return
 	}
+	l.clusterRegistrationOwned = acquired
 	p.receiver.Started()
 	l.lifecycleState = actorStarted
 	started = true
@@ -61,8 +60,8 @@ func (l *actorLifecycleState) stop(call *execution) {
 		p.system.registry.remove(p.self().ID(), p)
 	}()
 	defer func() {
-		if l.clusterRegistrationOwned && p.unRegisterFromCluster != nil {
-			if err := p.unRegisterFromCluster(p.system.clusterProvider, p.system.config, p.self()); err != nil {
+		if l.clusterRegistrationOwned {
+			if err := p.system.unregisterClusterActor(p.self()); err != nil {
 				p.system.Logger().Warn("unregister from cluster failed, stale routing entry may remain", "id", p.self(), "err", err)
 			}
 		}

@@ -11,44 +11,42 @@ func (x *System) tellWithSender(target ActorRef, msg proto.Message, sender Actor
 		return
 	}
 	if target.isDirect() {
-		targetAddr := target.directAddress()
-		if targetAddr == x.addr {
+		if target.directAddress() == x.addr {
 			x.sendToLocal(target, msg, sender, msgSnId)
 		} else {
 			x.sendToRemote(x.routing.resolve(x, target), target, msg, sender, msgSnId)
 		}
-	} else {
-		//fast path: already registered locally
-		if proc := x.registry.lookup(target.ID()); proc != nil {
-			if _, ok := msg.(*message.Poison); ok {
-				proc.poison()
-				return
-			}
-			proc.send(newContext(proc.self(), sender, msg, msgSnId, x))
-		} else {
-			route := x.routing.resolve(x, target)
-			ownerAddress := route.address
-			if ownerAddress == "" {
-				// Fail a waiting Ask NOW rather than wait out askTimeout: "no node hosts this
-				// kind" is as decidable here as a missing actor or a dead mailbox.
-				if sender != nil && sender.isAsk() {
-					sender.Tell(message.WithErrCode(message.CodeActorNotFound, "actor kind is not hosted by any node in the cluster"))
-				}
-				x.Logger().Error("actor kind not in cluster",
-					"actor", target, "msgName", proto.MessageName(msg))
-				// no mailbox was involved, so Owner is nil
-				x.emitDeadLetter(DeadLetter{Target: target, Sender: sender, Message: msg,
-					MsgSnId: msgSnId, Reason: DeadLetterReasonNoOwner})
-				return
-			}
-			if ownerAddress == x.addr {
-				// this node owns the kind; sendToLocal activates on demand, after its poison check
-				x.sendToLocal(target, msg, sender, msgSnId)
-			} else {
-				x.sendToRemote(route, target, msg, sender, msgSnId)
-			}
-		}
+		return
 	}
+	// Fast path: cluster grain already registered locally.
+	if proc := x.registry.lookup(target.ID()); proc != nil {
+		if _, ok := msg.(*message.Poison); ok {
+			proc.poison()
+			return
+		}
+		proc.send(newContext(proc.self(), sender, msg, msgSnId, x))
+		return
+	}
+	route := x.routing.resolve(x, target)
+	if route.address == "" {
+		// Fail a waiting Ask NOW rather than wait out askTimeout: "no node hosts this
+		// kind" is as decidable here as a missing actor or a dead mailbox.
+		if sender != nil && sender.isAsk() {
+			sender.Tell(message.WithErrCode(message.CodeActorNotFound, "actor kind is not hosted by any node in the cluster"))
+		}
+		x.Logger().Error("actor kind not in cluster",
+			"actor", target, "msgName", proto.MessageName(msg))
+		// no mailbox was involved, so Owner is nil
+		x.emitDeadLetter(DeadLetter{Target: target, Sender: sender, Message: msg,
+			MsgSnId: msgSnId, Reason: DeadLetterReasonNoOwner})
+		return
+	}
+	if route.address == x.addr {
+		// this node owns the kind; sendToLocal activates on demand, after its poison check
+		x.sendToLocal(target, msg, sender, msgSnId)
+		return
+	}
+	x.sendToRemote(route, target, msg, sender, msgSnId)
 }
 
 func (x *System) tell(target ActorRef, msg proto.Message) {

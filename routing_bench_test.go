@@ -4,21 +4,11 @@ import (
 	"testing"
 
 	"github.com/chenxyzl/grain/internal/message"
+	"github.com/chenxyzl/grain/internal/ringbuffer"
 )
 
-// Isolate routing to an already registered peer stream, excluding serialization,
-// mailbox processing and network I/O. Both variants retain the registry lookup.
-type benchmarkStreamSink struct {
-	ref  ActorRef
-	last Context
-}
-
-func (p *benchmarkStreamSink) self() ActorRef    { return p.ref }
-func (*benchmarkStreamSink) opts() *actorOptions { return nil }
-func (*benchmarkStreamSink) init()               {}
-func (*benchmarkStreamSink) poison()             {}
-func (p *benchmarkStreamSink) send(ctx Context)  { p.last = ctx }
-
+// BenchmarkStreamRouting compares cached vs rebuilt outbound stream reference routing
+// into a registered write_stream processor mailbox.
 func BenchmarkStreamRouting(b *testing.B) {
 	for _, cached := range []bool{false, true} {
 		name := "rebuild-reference"
@@ -27,9 +17,25 @@ func BenchmarkStreamRouting(b *testing.B) {
 		}
 		b.Run(name, func(b *testing.B) {
 			sys := newTestSystemTB(b)
+			sys.config.deadLetterHandler = func(DeadLetter) {}
 			peer := "127.0.0.1:34567"
 			stream := newDirectActorRef(defaultWriteStreamKind, peer, sys.addr, sys)
-			sys.registry.processes.Set(stream.ID(), &benchmarkStreamSink{ref: stream})
+			act := &sink{}
+			opts := newOpts(func() Actor { return act })
+			opts.selfRef = stream
+			opts.kind = stream.Kind()
+			proc := &processorMailBox{
+				actorOptions: opts,
+				system:       sys,
+				mailbox:      ringbuffer.New[Context](1024, 1<<20),
+				receiver:     act,
+			}
+			act._init(stream)
+			proc.initializeScheduling()
+			sys.registry.processes.Set(stream.ID(), proc)
+			proc.init()
+			defer proc.poison()
+
 			target := newDirectActorRef("player", "123456789", peer, sys)
 			msg := &message.Subscribe{}
 			sys.routing.resolve(sys, target) // exclude cache population from steady-state timing
@@ -70,5 +76,3 @@ func BenchmarkRoutingResolver(b *testing.B) {
 		})
 	}
 }
-
-func (*benchmarkStreamSink) interruptDrain() {}

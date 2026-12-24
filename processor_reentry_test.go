@@ -11,14 +11,6 @@ import (
 	"github.com/chenxyzl/grain/internal/ringbuffer"
 )
 
-func newFakeSys() *System {
-	s := newSystem(newConfig("test", "1", nil, WithAskTimeout(5*time.Second)))
-	s.lifecycle.setPhase(systemRunning)
-	s.addr = "test"
-	s.clusterProvider = nil
-	return s
-}
-
 // newTestProcessor mirrors buildProcessor without the registry publish dance. The
 // mailbox can grow, like production, so a self-Ask never overflows for want of a single slot.
 func newTestProcessor(sys *System, r Actor, mailbox int) *processorMailBox {

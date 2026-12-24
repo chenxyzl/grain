@@ -141,6 +141,3 @@ func (x *config) getEventStreamWatchPath() string {
 func (x *config) getActorRegisterName(ref ActorRef) string {
 	return "/" + x.clusterName + "/" + ref.ID()
 }
-func (x *config) getClusterUrls() []string {
-	return x.clusterUrls
-}

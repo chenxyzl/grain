@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net"
 	"os"
 	"strconv"
 	"sync"
@@ -37,46 +36,11 @@ func TestConcurrentSpawnSharesOptions(t *testing.T) {
 	}
 }
 
-func TestConfigurationRejectsInvalidOptions(t *testing.T) {
-	for _, option := range []Option{WithShutdownTimeout(0), WithEtcdLeaseTTL(time.Millisecond), WithKind("bad", nil), WithKind("bad", func() Actor { return &schedulerTestActor{} }, WithMailboxSize(100), WithMailboxMaxSize(1))} {
-		if _, err := NewSystem("test", WithEtcdEndpoints("localhost:2379"), option); err == nil {
-			t.Fatal("invalid configuration accepted")
-		}
-	}
+func TestSpawnRejectsInvalidMailboxBeforeProducer(t *testing.T) {
 	s := newTestSystem(t)
 	if _, err := s.SpawnNamed(func() Actor { t.Fatal("called producer"); return nil }, "bad", WithMailboxSize(-1)); err == nil {
 		t.Fatal("invalid mailbox accepted")
 	}
-}
-
-func TestFailedStartReleasesListener(t *testing.T) {
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	addr := l.Addr().String()
-	// The gRPC listener cannot process etcd requests.
-	l.Close()
-	s, err := NewSystem("fail", WithEtcdEndpoints(addr), WithGRPCListenAddr(addr), WithEtcdRequestTimeout(100*time.Millisecond))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s.Spawn(func() Actor { return &schedulerTestActor{} }); !errors.Is(err, ErrNotStarted) {
-		t.Fatal(err)
-	}
-	if err := s.Start(t.Context()); err == nil {
-		t.Fatal("expected startup error")
-	}
-	select {
-	case <-s.Done():
-	default:
-		t.Fatal("startup did not finish cleanup")
-	}
-	l, err = net.Listen("tcp", addr)
-	if err != nil {
-		t.Fatal(err)
-	}
-	l.Close()
 }
 
 func TestConcurrentShutdown(t *testing.T) {
@@ -217,12 +181,16 @@ func TestTwoNodeLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := defaultRegisterToCluster(lost, server.config, retryRef); err != nil || lost.attempts != 2 {
-		t.Fatalf("attempts=%d, err=%v", lost.attempts, err)
+	server.clusterProvider = lost
+	if acquired, err := server.registerClusterActor(retryRef); err != nil || !acquired || lost.attempts != 2 {
+		server.clusterProvider = a
+		t.Fatalf("acquired=%v, attempts=%d, err=%v", acquired, lost.attempts, err)
 	}
-	if err := defaultUnregisterFromCluster(lost, server.config, retryRef); err != nil {
+	if err := server.unregisterClusterActor(retryRef); err != nil {
+		server.clusterProvider = a
 		t.Fatal(err)
 	}
+	server.clusterProvider = a
 	key := "/" + cluster + "/retry"
 	for _, provider := range []clusterProvider{a, a, b} {
 		ok, err := provider.setTxn(key, "same-address")

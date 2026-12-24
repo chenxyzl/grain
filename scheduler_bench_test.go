@@ -123,7 +123,7 @@ func BenchmarkIdleActorFootprint(b *testing.B) {
 			settled := started.Load() == actors
 			if settled {
 				for _, ref := range refs {
-					if !schedulerIdle(sys.registry.lookup(ref.ID()).(*processorMailBox)) {
+					if !schedulerIdle(sys.registry.lookup(ref.ID())) {
 						settled = false
 						break
 					}

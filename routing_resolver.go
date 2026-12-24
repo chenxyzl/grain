@@ -108,7 +108,7 @@ func (r *routingResolver) resolveMiss(sys *System, generation *routingGeneration
 		if !target.isCluster() {
 			return resolvedRoute{}
 		}
-		route.address = sys.addrHash.resolveAddressFromAddrs(generation.byKind[target.Kind()], target.Name())
+		route.address = resolveAddressFromAddrs(generation.byKind[target.Kind()], target.Name())
 	}
 	if (direct || route.address != "") && route.address != sys.addr {
 		route.stream = generation.streamRef(sys, route.address)

@@ -1,9 +1,7 @@
 package grain
 
 import (
-	"context"
 	"strconv"
-	"sync"
 	"testing"
 	"time"
 
@@ -55,44 +53,6 @@ func TestMemberPathRoundTripsThroughParse(t *testing.T) {
 	}
 }
 
-// eventStreamProvider stubs just the subscription-registry calls eventStream makes.
-type eventStreamProvider struct {
-	clusterProvider
-	mu   sync.Mutex
-	keys map[string]string
-}
-
-func (p *eventStreamProvider) registerEventStream(ctx context.Context, path string, val string) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.keys == nil {
-		p.keys = map[string]string{}
-	}
-	p.keys[path] = val
-	return nil
-}
-func (p *eventStreamProvider) unregisterEventStream(ctx context.Context, path string) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	delete(p.keys, path)
-	return nil
-}
-func (p *eventStreamProvider) watchEventStream(context.Context, string, func(watchOp, string, []byte)) (context.CancelFunc, error) {
-	return nil, nil // no peers in this test
-}
-func (p *eventStreamProvider) has(path string) bool {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	_, ok := p.keys[path]
-	return ok
-}
-
 // A local publish must reach every subscriber, and stop reaching one that unsubscribed. Covers the
 // subscription table holding a prebuilt ActorRef per subscriber rather than re-parsing the id on
 // every delivery.
@@ -101,7 +61,7 @@ func TestEventStreamPublishReachesSubscribers(t *testing.T) {
 	prov := &eventStreamProvider{}
 	sys.clusterProvider = prov
 
-	es := newEventStream(1, prov, sys.config.getEventStreamWatchPath())
+	es := newEventStream(1, prov, sys.config.getEventStreamWatchPath(), t.Context())
 	esRef, err := sys.SpawnNamed(func() Actor { return es }, eventStreamWatchName,
 		withBuiltinKind(defaultSystemKind))
 	if err != nil {

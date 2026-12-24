@@ -16,6 +16,8 @@ import (
 
 var _ Actor = (*eventStream)(nil)
 
+const eventSyncRetryInterval = time.Second
+
 type eventStream struct {
 	startup     context.Context
 	stopWatch   context.CancelFunc
@@ -38,32 +40,29 @@ type eventStream struct {
 	syncNotify        chan struct{}       // cap 1, coalesced wakeup for sync worker
 	syncCancel        context.CancelFunc  // non-nil while sync worker is registered as running
 	syncDone          chan struct{}
-	retryInterval     time.Duration
 }
 
-func newEventStream(nodeId uint64, provider eventRegistry, eventStreamPrefix string) *eventStream {
+func newEventStream(nodeId uint64, provider eventRegistry, eventStreamPrefix string, startup context.Context) *eventStream {
 	return &eventStream{
+		startup:           startup,
+		initialized:       make(chan error, 1),
 		nodeId:            nodeId,
 		provider:          provider,
 		eventStreamPrefix: eventStreamPrefix,
 		eventStreamMaps:   safemap.NewRWMap[string, *safemap.RWMap[uint64, ActorRef]](),
 		sub:               make(map[string]map[string]ActorRef),
+		desiredRegistered: make(map[string]bool),
+		pendingEventSync:  make(map[string]struct{}),
 		syncNotify:        make(chan struct{}, 1),
-		retryInterval:     time.Second,
 	}
 }
 
 func (x *eventStream) Started() {
 	ctx := x.startup
-	if ctx == nil {
-		ctx = context.Background()
-	}
 	x.startup = nil
 	err := errors.New("event stream startup interrupted")
 	defer func() {
-		if x.initialized != nil {
-			x.initialized <- err
-		}
+		x.initialized <- err
 	}()
 	err = x.watchEventStream(ctx)
 	if err != nil {
@@ -215,38 +214,18 @@ func (x *eventStream) getRemoteActorsByEvent(event proto.Message) []ActorRef {
 // Coalesced per event: rapid subscribe/unsubscribe pairs never queue stale commands.
 func (x *eventStream) enqueueEventSync(event string, wantRegistered bool) {
 	x.syncMu.Lock()
-	if x.desiredRegistered == nil {
-		x.desiredRegistered = make(map[string]bool)
-	}
-	if x.pendingEventSync == nil {
-		x.pendingEventSync = make(map[string]struct{})
-	}
 	x.desiredRegistered[event] = wantRegistered
 	x.pendingEventSync[event] = struct{}{}
-	if x.syncNotify == nil {
-		x.syncNotify = make(chan struct{}, 1)
-	}
-	notify := x.syncNotify
 	x.syncMu.Unlock()
 	select {
-	case notify <- struct{}{}:
+	case x.syncNotify <- struct{}{}:
 	default:
 	}
-}
-
-func (x *eventStream) pendingSyncCount() int {
-	x.syncMu.Lock()
-	n := len(x.pendingEventSync)
-	x.syncMu.Unlock()
-	return n
 }
 
 // syncPendingOnce attempts to reconcile every unconverged event against its CURRENT desired
 // state, returning whether any pending items remain (due to failure or concurrent state flip).
 func (x *eventStream) syncPendingOnce(ctx context.Context) bool {
-	if ctx == nil {
-		ctx = context.Background()
-	}
 	x.syncMu.Lock()
 	if len(x.pendingEventSync) == 0 {
 		x.syncMu.Unlock()
@@ -332,18 +311,10 @@ func (x *eventStream) startSyncWorker() {
 		x.syncMu.Unlock()
 		return
 	}
-	if x.syncNotify == nil {
-		x.syncNotify = make(chan struct{}, 1)
-	}
 	ctx, cancel := context.WithCancel(context.Background())
 	x.syncCancel = cancel
 	done := make(chan struct{})
 	x.syncDone = done
-	notify := x.syncNotify
-	interval := x.retryInterval
-	if interval <= 0 {
-		interval = time.Second
-	}
 	x.syncMu.Unlock()
 
 	go func() {
@@ -363,7 +334,7 @@ func (x *eventStream) startSyncWorker() {
 			select {
 			case <-ctx.Done():
 				return
-			case <-notify:
+			case <-x.syncNotify:
 			case <-retryC:
 				stopTimer()
 			}
@@ -376,7 +347,7 @@ func (x *eventStream) startSyncWorker() {
 					continue
 				}
 				if retryTimer == nil {
-					retryTimer = time.NewTimer(interval)
+					retryTimer = time.NewTimer(eventSyncRetryInterval)
 					retryC = retryTimer.C
 				}
 			} else {

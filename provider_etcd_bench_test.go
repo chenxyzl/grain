@@ -1,18 +1,11 @@
 package grain
 
 import (
-	"io"
-	"log/slog"
 	"strconv"
 	"testing"
 
 	"go.etcd.io/etcd/api/v3/mvccpb"
 )
-
-// discardLogger keeps the member-change logging out of the measurement.
-func discardLogger() *slog.Logger {
-	return slog.New(slog.NewTextHandler(io.Discard, nil))
-}
 
 // A cluster ref built per message — which is the documented pattern, since ClusterRef
 // keys on things like a player id — starts with an empty address cache, so every send resolves

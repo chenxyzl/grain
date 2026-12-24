@@ -67,7 +67,7 @@ func (x *streamWriteActor) Started() {
 	}()
 }
 
-func (x *streamWriteActor) watchStream(stream remote2.Remoting_ListenClient, owner process) {
+func (x *streamWriteActor) watchStream(stream remote2.Remoting_ListenClient, owner *processorMailBox) {
 	unknownMsg, err := stream.Recv()
 	x.interrupt()
 	switch {
@@ -90,7 +90,7 @@ func (x *streamWriteActor) watchStream(stream remote2.Remoting_ListenClient, own
 
 // Called concurrently with Send. ctx and cancel are fixed before publication.
 func (x *streamWriteActor) drainUntil(timeout time.Duration) {
-	if x.ctx == nil || x.ctx.Err() != nil {
+	if x.ctx.Err() != nil {
 		return
 	}
 	timer := time.AfterFunc(timeout, x.interrupt)
@@ -98,9 +98,7 @@ func (x *streamWriteActor) drainUntil(timeout time.Duration) {
 }
 
 func (x *streamWriteActor) interrupt() {
-	if x.cancel != nil {
-		x.cancel()
-	}
+	x.cancel()
 }
 func (x *streamWriteActor) PreStop() {
 	defer func() {
@@ -113,7 +111,7 @@ func (x *streamWriteActor) PreStop() {
 		err := x.remote.CloseSend()
 		if err != nil {
 			x.Logger().Error("streamWriteActor close grpc send stream err", "error", err)
-		} else if x.ctx != nil {
+		} else {
 			// Wait for peer EOF or a bounded cap so a single blackholed peer cannot stall
 			// shutdown for the entire drain budget.
 			eofCap := min(x.System().config.shutdownTimeout, 2*time.Second)
