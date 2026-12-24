@@ -4,17 +4,16 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-// mailboxEntry is stored by value inside the mailbox ring buffer so ordinary Tell sends
-// incur zero heap allocations. Local Ask replies carry replySys != nil with correlation id
-// in msgSnId, only materializing a *ActorRef if the handler explicitly reads ctx.Sender()
-// or hits dead letters.
+// mailboxEntry 按值存放在邮箱环形队列中，使普通 Tell 投递零堆分配。
+// 本地 Ask 仅记录 replySys != nil 与关联号 msgSnId，不提前构造 *ActorRef；
+// 只有业务主动读取 ctx.Sender() 或进入死信/远端写流时才按需物化回复引用。
 type mailboxEntry struct {
-	target   *ActorRef
-	sender   *ActorRef
-	replySys *System // non-nil iff this entry is a local Ask (correlation id == msgSnId)
-	msgSnId  uint64
-	message  proto.Message
-	hops     uint32
+	target   *ActorRef     // 目标 Actor 引用
+	sender   *ActorRef     // 显式发送方（远端 Ask 或带 sender 的投递）；本地 Ask 时为 nil
+	replySys *System       // 非 nil 表示本消息是本地 Ask，回复直接投递到 replySys.pending[msgSnId]
+	msgSnId  uint64        // 请求关联号（普通 Tell 为 0，避免争用全局 askId 缓存行）
+	message  proto.Message // 实际业务消息载荷
+	hops     uint32        // 跨节点转发跳数（防集群拓扑抖动时路由环路）
 }
 
 func (e mailboxEntry) isAsk() bool {
@@ -31,16 +30,12 @@ func (e mailboxEntry) senderRef() *ActorRef {
 	return nil
 }
 
-// Context is a lightweight value carrying metadata and reply/forward helpers for one message
-// delivered to Receive. Passing by value keeps synchronous handlers allocation-free on the
-// stack while allowing callers to copy Context by value and retain it across goroutines for
-// asynchronous or deferred Reply/ReplyError/Forward calls.
+// Context 是传递给 Receive 的轻量值类型上下文，携带消息元数据与 Reply/Forward 能力。
+// 按值传参让同步处理完全落在栈上（0 堆分配），同时允许业务按值保存或传入子协程做延迟/异步回复。
 //
-// Concurrency caveats when retaining Context outside Receive:
-//   - Message() still returns the shared proto.Message pointer; proto.Clone before mutating
-//     concurrently.
-//   - Async goroutines must not access actor fields without synchronization, and must not
-//     call reentrant BaseActor.Ask or AskContext.
+// 跨协程保留 Context 时的注意事项：
+//   - Message() 返回的仍是共享的 proto.Message 指针；并发修改前需先 proto.Clone。
+//   - 异步协程不得无同步访问 Actor 自身状态，也不得调用可重入的 BaseActor.Ask / AskContext。
 type Context struct {
 	mailboxEntry
 	system *System
@@ -48,13 +43,14 @@ type Context struct {
 
 func (x Context) Target() *ActorRef { return x.target }
 
-// Sender returns the sender reference, or nil for fire-and-forget Tell.
-// For local Asks, each call may construct a fresh *ActorRef; compare logical identity with
-// ID() and store the result in a local variable if reused within a handler.
+// Sender 返回发送方引用（普通 Tell 返回 nil）。
+// 本地 Ask 每次调用会按需构造新的 *ActorRef；逻辑身份比较请用 ID()，同一 handler 内多次使用建议存局部变量。
 func (x Context) Sender() *ActorRef      { return x.senderRef() }
 func (x Context) Message() proto.Message { return x.message }
 func (x Context) MessageID() uint64      { return x.msgSnId }
 
+// Reply 向当前请求的发起方回复消息：
+// 本地 Ask 走直达快路径（直接写 pending 等待表，零路由、零引用分配）；远端 Ask 则经由 tellEnvelope 走写流回传。
 func (x Context) Reply(message proto.Message) {
 	if message == nil {
 		if x.system != nil {
@@ -62,7 +58,7 @@ func (x Context) Reply(message proto.Message) {
 		}
 		return
 	}
-	// Fast path: local Ask reply bypasses routing and ActorRef allocation.
+	// 快路径：本地 Ask 直接交付到发起方系统的 pending 表，绕过路由与 ActorRef 分配。
 	if x.replySys != nil {
 		x.replySys.pending.deliverReply(x.msgSnId, message)
 		return
@@ -82,8 +78,8 @@ func (x Context) Reply(message proto.Message) {
 	})
 }
 
-// Forward re-sends this message to target as-is, keeping the original sender/reply endpoint and
-// msgSnId so target replies directly to the original caller.
+// Forward 将当前消息原样转发给 target，保留原始 sender/replySys、msgSnId 与 hops，
+// 使下游目标可以直接 Reply 给最初的请求方。
 func (x Context) Forward(target *ActorRef) {
 	if x.system == nil {
 		return

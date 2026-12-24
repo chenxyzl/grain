@@ -26,18 +26,20 @@ func phaseOf(v *processorMailBox) drainPhase {
 	return business
 }
 
-// drainAllActors returns (businessDrained, allDrained).
+// drainAllActors 按依赖顺序分四阶段排空全节点 Actor：
+//  1. business（普通业务 Actor）
+//  2. lateBusiness（WithStopFirst(false) 的延迟退出业务 Actor）
+//  3. events（全局事件流 Actor，确保业务 PreStop 中的 Unsubscribe 有机会落库）
+//  4. writers（出站写流 Actor，确保在途回复与退订尽量发往对端）
 //
-// businessDrained is load-bearing for etcd lease revocation: every grain's single-activation
-// lock hangs off this node's lease, so revoking while a business actor is still running would
-// let a peer double-activate the grain. A stalled outbound write stream to a dead peer does not
-// hold any grain activation, so writers timing out alone must not suppress lease revocation.
+// 返回值 (businessDrained, allDrained) 中，businessDrained 直接决定能否安全撤销 etcd lease：
+// 只要仍有业务 Actor 未排空，就绝不能主动撤销租约，否则集群 Grain 激活锁会提前释放导致其他节点双活；
+// 反之，若业务已全部排空而仅写流对端失联超时，则仍可安全撤销租约。
 func (x *System) drainAllActors() (businessDrained bool, allDrained bool) {
 	x.Logger().Info("stop all actors begin")
-	// Refuse on-demand activation from here on: grpc still listens until cleanup stops it.
+	// 立即关闭注册表准入、停掉系统定时器并唤醒所有阻塞中的 Ask，避免停机干等 askTimeout。
 	x.registry.closeRegistration()
 	x.timers.stop()
-	// Wake Asks blocked on a reply so shutdown doesn't wait out askTimeout.
 	x.pending.wakePendingAsks()
 	groups := make(map[drainPhase][]*processorMailBox, 4)
 	x.registry.rangeIt(func(_ string, p *processorMailBox) {
@@ -52,8 +54,8 @@ func (x *System) drainAllActors() (businessDrained bool, allDrained bool) {
 	if !x.drainPhase(lateBusiness, groups[lateBusiness], deadline) {
 		businessDrained = false
 	}
-	// Guarantee a minimal grace floor for events and writers even if lateBusiness
-	// consumed the shared deadline, so Unsubscribe and CloseSend aren't cut off at 0ms.
+	// 即使 lateBusiness 耗尽了第二份共享预算，也为 events 和 writers 保留最低保底预算，
+	// 避免 Unsubscribe 与写流 CloseSend 被 0ms 直接掐断。
 	infraFloor := min(x.config.shutdownTimeout, minInfraDrainGraceCap)
 	eventsDeadline := deadline
 	if minEnd := time.Now().Add(infraFloor); eventsDeadline.Before(minEnd) {

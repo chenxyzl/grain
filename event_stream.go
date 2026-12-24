@@ -27,23 +27,21 @@ type eventStream struct {
 	nodeId            uint64
 	eventStreamPrefix string
 
-	// Remote subscriber index: updated exclusively by parseWatchEventStream (local nodeId is
-	// excluded since broadcastPublish delivers locally via x.sub directly). Readers on
-	// PublishGlobal read remoteSnapshot lock-free with zero allocations.
+	// 远端订阅者索引：仅由 parseWatchEventStream 维护（本机 nodeId 与本机静态地址均排除，
+	// 因为 broadcastPublish 直接从 x.sub 本地投递）。PublishGlobal 读取不可变快照 remoteSnapshot，0 锁 0 分配。
 	remoteMu       sync.Mutex
 	remoteSubs     map[string]map[uint64]*ActorRef
 	remoteSnapshot atomic.Pointer[map[string][]*ActorRef]
 
-	// sub maps eventName -> actorId -> subscriber ref (owned by the actor's serialized Receive).
+	// 本地订阅表：eventName -> actorId -> 订阅者引用（仅在 eventStream 串行 Receive 中访问）。
 	sub map[string]map[string]*ActorRef
 
-	// Async etcd subscription sync state. Kept off the actor's Receive goroutine so slow or
-	// failing etcd RPCs never block PublishLocal/PublishGlobal or overflow the actor's mailbox.
+	// 异步 etcd 订阅同步状态：由独立后台协程收敛到 etcd，避免慢/失败的 etcd RPC 阻塞事件发布或打满邮箱。
 	syncMu            sync.Mutex
-	desiredRegistered map[string]bool     // event -> wantRegistered
-	pendingEventSync  map[string]struct{} // events not yet converged in etcd
-	syncNotify        chan struct{}       // cap 1, coalesced wakeup for sync worker
-	syncCancel        context.CancelFunc  // non-nil while sync worker is registered as running
+	desiredRegistered map[string]bool     // eventName -> 期望在 etcd 中是否已注册
+	pendingEventSync  map[string]struct{} // 尚未与 etcd 收敛一致的事件集合
+	syncNotify        chan struct{}       // 容量 1，合并唤醒后台同步协程
+	syncCancel        context.CancelFunc  // 非 nil 表示后台同步协程运行中，PreStop 时取消以中断在途 RPC
 	syncDone          chan struct{}
 }
 
@@ -197,8 +195,8 @@ func (x *eventStream) parseWatchEventStream(op watchOp, key string, value []byte
 	if !actorRef.isValid() {
 		return fmt.Errorf("invalid eventStream, unparsable actor id %q, key:%v", string(value), key)
 	}
-	// After a fast restart on the same static address, an old nodeId's lease may still point
-	// to our own address; skip it so PublishGlobal does not echo back to local subscribers.
+	// 固定端口节点在旧租约过期前快速重启时，旧 nodeId 的事件键仍指向本机地址，
+	// 此处一并过滤，防止 PublishGlobal 通过远端路径回投自己造成双倍投递。
 	if actorRef.ID() == x.Self().ID() || (actorRef.isDirect() && actorRef.directAddress() == x.System().addr) {
 		return nil
 	}
@@ -215,6 +213,8 @@ func (x *eventStream) parseWatchEventStream(op watchOp, key string, value []byte
 	return nil
 }
 
+// publishRemoteSnapshotLocked 构建新的不可变远端订阅快照并原子发布，同时按 ActorRef.ID() 去重
+// （防止对端固定端口重启期间新旧两个 nodeId 指向同一地址导致重复扇出）。需持有 remoteMu。
 func (x *eventStream) publishRemoteSnapshotLocked() {
 	snap := make(map[string][]*ActorRef, len(x.remoteSubs))
 	for eventName, nodes := range x.remoteSubs {

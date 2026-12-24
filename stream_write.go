@@ -19,7 +19,7 @@ const (
 	defaultStreamDialCap = 5 * time.Second
 )
 
-// streamWriteActor sends messages to one remote rpcServer over a single gRPC stream.
+// streamWriteActor 负责向单个远端节点维持一条单向 gRPC 出站写流，通过 Actor 串行化发送顺序。
 var _ Actor = (*streamWriteActor)(nil)
 
 type streamWriteActor struct {
@@ -55,9 +55,8 @@ func (x *streamWriteActor) Started() error {
 		x.executionGate.owner.poison()
 		return nil
 	}
-	// Bound the initial stream handshake so a blackholed TCP peer cannot stall Started()
-	// for minutes; CAS arbitrates timer vs Listen completion so a late timer cannot cancel
-	// an already-established healthy stream.
+	// 限制初始建连握手超时，防止对端 TCP 黑洞拖死 Started()；
+	// 使用 CompareAndSwap 在超时定时器与 Listen 返回之间严格仲裁，避免迟到回调误杀已健康建连的流。
 	var connected atomic.Bool
 	dialTimeout := min(x.System().config.shutdownTimeout, defaultStreamDialCap)
 	connectTimer := time.AfterFunc(dialTimeout, func() {
@@ -83,6 +82,7 @@ func (x *streamWriteActor) Started() error {
 	}
 	x.conn = conn
 	x.remote = stream
+	// 捕获当前 processor 实例引用，确保旧流的 watchStream 退出时只停止自己、绝不误杀同名新流。
 	owner := x.executionGate.owner
 	x.workerDone = make(chan struct{})
 	go func() {
@@ -176,8 +176,8 @@ func (x *streamWriteActor) Receive(ctx Context) {
 	} else if ctx.replySys != nil {
 		sender = formatReplyID(ctx.msgSnId, ctx.replySys.addr)
 	}
-	// Allocate a fresh Envelope and payload per Send to strictly honor grpc.ClientStream.SendMsg's
-	// immutability contract (global tracing, stats handlers, interceptors, and retries may read lazily).
+	// 每次 Send 分配独立的 Envelope 与序列化载荷，严格遵守 grpc.ClientStream.SendMsg 的不可变契约
+	// （全局 tracing、StatsHandler、拦截器或 gRPC 重试都可能在 Send 返回后延迟读取消息）。
 	x.sendToRemote(ctx, &remote2.Envelope{
 		Sender:  sender,
 		Target:  ctx.target.ID(),

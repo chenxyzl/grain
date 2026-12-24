@@ -160,8 +160,8 @@ func (x *providerEtcd) parseWatch(op mvccpb.Event_EventType, key string, value [
 	x.publishNodesLocked()
 }
 
-// applyMemberLocked applies one member-key change to nodeMap. Hold nodeChangeLocker;
-// caller must call publishNodesLocked before releasing it so version and snapshot update atomically.
+// applyMemberLocked 将单条成员变更事件合入 nodeMap（严格校验成员前缀，忽略畸形/嵌套键）。
+// 调用方必须持有 nodeChangeLocker，并在解锁前统一调用 publishNodesLocked() 原子发布快照。
 func (x *providerEtcd) applyMemberLocked(op mvccpb.Event_EventType, key string, value []byte) {
 	idStr, ok := strings.CutPrefix(key, x.config.getMemberPrefix())
 	if !ok || idStr == "" || strings.IndexByte(idStr, '/') >= 0 {
@@ -187,8 +187,8 @@ func (x *providerEtcd) applyMemberLocked(op mvccpb.Event_EventType, key string, 
 	x.logger.Info("watcher key changed, success", "key", id, "v", a)
 }
 
-// publishNodesLocked increments version and atomically publishes the paired snapshot.
-// Hold nodeChangeLocker.
+// publishNodesLocked 在持有 nodeChangeLocker 下自增版本号并与最新成员切片配对原子发布，
+// 保证 routingResolver 读到的版本号与快照永远严格一致，避免版本超前引发锁空转。
 func (x *providerEtcd) publishNodesLocked() {
 	x.version++
 	nodes := make([]nodeState, 0, len(x.nodeMap))

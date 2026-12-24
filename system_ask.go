@@ -26,14 +26,14 @@ type pendingShardBody struct {
 	replies map[uint64]*pendingWaiter
 }
 
-// pendingShard spaces adjacent shards 64 bytes apart so neighboring shard mutexes never
-// share a cache line. Per-shard closed flags avoid a global RWMutex on concurrent Asks
-// while preserving exact linearizability with wakePendingAsks.
+// pendingShard 对相邻分片按 64 字节缓存行对齐填充，避免高并发 Ask 时相邻分片互斥锁产生伪共享。
+// 每个分片各自维护 closed 标记，既移除全局 RWMutex 争用，又保证与 wakePendingAsks 严格线性化。
 type pendingShard struct {
 	pendingShardBody
 	_ [(64 - unsafe.Sizeof(pendingShardBody{})%64) % 64]byte
 }
 
+// pendingRequests 是本节点所有在途 Ask 的 32 分片等待表（requestID -> *pendingWaiter）。
 type pendingRequests struct {
 	shards [pendingShardCount]pendingShard
 }
@@ -48,7 +48,7 @@ func (p *pendingRequests) shard(snId uint64) *pendingShard {
 	return &p.shards[snId&(pendingShardCount-1)]
 }
 
-// registerAsk checks admission and inserts a pooled waiter under one shard mutex.
+// registerAsk 校验停机准入并在单分片锁下登记一个池化 waiter；若系统正在停机则返回 nil。
 func (x *System) registerAsk(snId uint64) *pendingWaiter {
 	if x.isStopping() {
 		return nil
@@ -69,9 +69,9 @@ func (x *System) registerAsk(snId uint64) *pendingWaiter {
 	return w
 }
 
-// deliverReply routes a response directly to its waiter. The non-blocking send to the
-// cap-1 channel runs under s.mu so cancelAsk can safely recycle the waiter into the pool
-// with zero possibility of a concurrent late send touching a reused channel.
+// deliverReply 将回复直接写入对应 waiter。
+// 关键不变式：容量为 1 的 channel 非阻塞发送在 s.mu 锁内完成，从而保证 cancelAsk 解锁后
+// 绝不会再有迟到协程向 w.ch 写入，使 waiter 可以零竞态安全归还 pendingWaiterPool。
 func (p *pendingRequests) deliverReply(snId uint64, msg proto.Message) {
 	s := p.shard(snId)
 	s.mu.Lock()
@@ -86,8 +86,7 @@ func (p *pendingRequests) deliverReply(snId uint64, msg proto.Message) {
 	s.mu.Unlock()
 }
 
-// cancelAsk removes the pending entry (idempotent) and recycles w back to pendingWaiterPool.
-// Must only be called by the owning Ask after awaitReply has returned.
+// cancelAsk 幂等移除等待项并将 waiter 排干后归还对象池（仅在所属 Ask 的 awaitReply 返回后调用）。
 func (p *pendingRequests) cancelAsk(snId uint64, w *pendingWaiter) {
 	s := p.shard(snId)
 	s.mu.Lock()
@@ -95,7 +94,7 @@ func (p *pendingRequests) cancelAsk(snId uint64, w *pendingWaiter) {
 		delete(s.replies, snId)
 	}
 	s.mu.Unlock()
-	// After s.mu unlocks, no goroutine can observe w in s.replies or deliver to w.ch.
+	// 解锁后已无任何协程能从 s.replies 查到 w 或向 w.ch 发送，可安全清槽并回池。
 	select {
 	case <-w.ch:
 	default:
@@ -114,8 +113,7 @@ func (p *pendingRequests) count() int {
 	return total
 }
 
-// wakePendingAsks closes registration on every shard and wakes all active waiters
-// with a non-blocking send under each shard's mutex (zero slice allocation).
+// wakePendingAsks 在系统停机排空开始时逐分片关闭新 Ask 准入，并在分片锁内非阻塞唤醒所有存量等待者（零切片分配）。
 func (p *pendingRequests) wakePendingAsks() {
 	stoppingMsg := message.WithErrCode(message.CodeSystemStopping, "actor system is stopping")
 	for i := range p.shards {

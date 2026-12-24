@@ -9,8 +9,7 @@ import (
 	"github.com/chenxyzl/grain/internal/ringbuffer"
 )
 
-// processorMailBox connects message storage, lifecycle and scheduling. Each
-// component owns its state; ordinary messages are handled by the drainer itself.
+// processorMailBox 是单个 Actor 运行时实例的载体，组合邮箱队列、生命周期、调度器、定时器与空闲钝化器。
 type processorMailBox struct {
 	actorOptions
 	system    *System
@@ -19,11 +18,11 @@ type processorMailBox struct {
 	scheduler mailboxScheduler
 	lifecycle actorLifecycleState
 	timers    timerGroup
-	idle      *idleController // nil when idleTimeout == 0
+	idle      *idleController // 仅在配置 WithIdleTimeout 时按需分配，未配置时为 nil 节省内存
 }
 
-// idleController tracks monotonic inactivity for actors configured with WithIdleTimeout.
-// Allocated on demand so actors without idle passivation pay only a nil pointer.
+// idleController 使用相对实例启动时刻的单调时钟追踪空闲时长（免疫 NTP 校时回拨）。
+// 持续忙碌的 Actor 会在定时器回调时主动撤防（disarm），等真正转入 idle 时再重新挂载，避免空转唤醒。
 type idleController struct {
 	owner      *processorMailBox
 	timeout    time.Duration
@@ -98,7 +97,8 @@ func (c *idleController) stop() {
 
 func (c *idleController) isBusy() bool {
 	p := c.owner
-	// Check order matches admission handoff: Push(Len>0) -> schedule(drainRunning) -> Pop(Len=0) -> unfinishedCalls++.
+	// 检查顺序必须与消息交接链严格一致：Push(Len>0) -> schedule(drainRunning) -> Pop(Len=0) -> unfinishedCalls++，
+	// 避免定时器恰好在入队出队窗口误判为空闲而提前钝化。
 	return p.mailbox.Len() > 0 ||
 		p.scheduler.drainStatus.Load() != int32(drainIdle) ||
 		p.scheduler.unfinishedCalls.Load() != 0
@@ -110,8 +110,8 @@ func (c *idleController) onTimer() {
 		return
 	}
 	if c.isBusy() {
-		// Disarm while busy so active actors don't wake up periodically; re-check after
-		// disarming (Dekker) so an actor that went idle concurrently is never missed.
+		// Actor 正忙时撤防定时器避免周期性空转；置 armed=false 后立即做一次 Dekker 重检，
+		// 防止与 finishDraining() 并发转入 idle 导致钝化定时器漏挂。
 		c.mu.Lock()
 		if c.closed {
 			c.mu.Unlock()
@@ -129,6 +129,7 @@ func (c *idleController) onTimer() {
 	}
 	remaining := c.timeout - time.Duration(c.monoNow()-c.lastActive.Load())
 	if remaining > 0 {
+		// 期间有过新活跃，按剩余时间精确续期。
 		c.rearm(remaining)
 		return
 	}
@@ -137,8 +138,8 @@ func (c *idleController) onTimer() {
 
 func (p *processorMailBox) self() *ActorRef { return p.selfRef }
 
-// Called before publishing the processor. Startup is first in the mailbox, so
-// even a concurrent send before the spawner starts draining cannot overtake Started.
+// initializeScheduling 在实例发布到 registry 之前调用：
+// 提前把 msgInitialize 压入队首，保证即使并发发送方先拉起 drainer，业务消息也绝不会越过 Started()。
 func (p *processorMailBox) initializeScheduling() {
 	if p.idleTimeout > 0 {
 		p.idle = newIdleController(p, p.idleTimeout)
@@ -175,6 +176,8 @@ func (p *processorMailBox) closeAdmission() {
 	}
 }
 
+// poison 是非阻塞停止门闩（不受邮箱满载影响）：
+// 先关闭入队与定时器、再发布 stopRequested 并唤醒 drainer 排空存量消息后执行 PreStop。
 func (p *processorMailBox) poison() {
 	if p.lifecycle.stopRequested.Load() {
 		p.scheduler.schedule()
@@ -182,7 +185,7 @@ func (p *processorMailBox) poison() {
 	}
 	p.closeAdmission()
 	if !p.lifecycle.stopRequested.Swap(true) {
-		// Standalone stops own a timer. System shutdown enforces the shared deadline.
+		// 独立停止写流时由其自持超时定时器；系统整体停机时则由 drainAllActors 统一控制共享截止时间。
 		if actor, ok := p.receiver.(drainControl); ok && !p.system.isStopping() {
 			actor.drainUntil(p.system.config.shutdownTimeout)
 		}

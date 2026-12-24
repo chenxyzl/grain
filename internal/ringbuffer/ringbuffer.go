@@ -16,10 +16,9 @@ const (
 	PushClosed
 )
 
-// RingBuffer is a FIFO queue backed by a ring that doubles on demand up to maxCap and
-// shrinks back to initCap with hysteresis once completely drained after a burst.
-// Neither end ever blocks: full at maxCap returns PushOverflow instead of parking the
-// sender, empty Pops (zero, false), which keeps the scheduler's drain-and-exit model.
+// RingBuffer 是非阻塞的有界 FIFO 环形缓冲队列：
+// 容量不足时按 2 倍扩容至 maxCap（满载直接返回 PushOverflow 不阻塞发送方），
+// 突发流量完全排空后带滞回（cap >= 4*initCap）收缩回 initCap，关闭且排空后直接释放底层数组。
 type RingBuffer[T any] struct {
 	mu      sync.Mutex
 	items   []T
@@ -130,8 +129,7 @@ func (rb *RingBuffer[T]) Pop() (T, bool) {
 	rb.items[rb.head] = zero
 	rb.head = rb.next(rb.head)
 	rb.size--
-	// Hysteresis shrink: reclaim burst allocations once completely drained.
-	// If already closed, release the backing slice instead of allocating a fresh one.
+	// 滞回缩容：队列彻底排空后回收突发大数组；若队列已关闭则直接置 nil 释放内存，避免再做无意义分配。
 	if rb.size == 0 {
 		if rb.closed {
 			rb.items = nil

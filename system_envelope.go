@@ -18,6 +18,8 @@ var (
 	msgNameUnsubscribe = string(proto.MessageName((*message.Unsubscribe)(nil)))
 )
 
+// recvEnvelope 是入站 gRPC 流收到远端信封后的统一入口。
+// 处理顺序严格遵循「控制消息拦截 -> 目标合法性与归属校验 -> 内建 Actor 保护 -> Protobuf 解包 -> 停机准入 -> 本地/转发投递」。
 func (x *System) recvEnvelope(envelope *remote.Envelope) {
 	if envelope == nil {
 		x.Logger().Error("recvEnvelope, nil envelope")
@@ -29,7 +31,7 @@ func (x *System) recvEnvelope(envelope *remote.Envelope) {
 			"actor", envelope.GetTarget(), "msgName", msgName)
 		return
 	}
-	// Validate target BEFORE any registry lookup or protobuf unmarshalling.
+	// 在查注册表与反序列化之前先校验目标 AID 合法性，防止畸形包穿透到路由层。
 	targetStr := envelope.GetTarget()
 	if targetStr == "" {
 		x.Logger().Error("recvEnvelope, empty target", "msgName", msgName)
@@ -40,7 +42,7 @@ func (x *System) recvEnvelope(envelope *remote.Envelope) {
 		x.Logger().Error("recvEnvelope, invalid target", "actor", targetStr, "msgName", msgName)
 		return
 	}
-	// Parse optional sender early so decode/routing errors can fail-fast a waiting remote Ask.
+	// 提前解析可选的 sender，便于后续路由/解码出错时立即给远端 Ask 回错。
 	var sender *ActorRef
 	if s := envelope.GetSender(); s != "" {
 		sender = newActorRefFromAID(s, x)
@@ -48,15 +50,14 @@ func (x *System) recvEnvelope(envelope *remote.Envelope) {
 			sender = nil
 		}
 	}
-	// Never re-forward an inbound direct envelope aimed at another node.
+	// 禁止对非本机地址的入站 direct 信封做二次转发，直接拒绝。
 	if target.isDirect() && target.directAddress() != x.addr {
 		x.Logger().Warn("recvEnvelope, refusing to forward non-local direct target",
 			"actor", targetStr, "localAddr", x.addr)
 		x.bestEffortRejectRemoteAsk(sender, target, message.WithErrCode(message.CodeActorNotFound, "direct target does not belong to this node"))
 		return
 	}
-	// Protect internal framework actors from remote control injection: outbound write_stream
-	// actors are strictly local, and system actors (event_stream) only accept user broadcasts.
+	// 保护内部框架 Actor 免受远端控制注入：write_stream 仅限本机调用，event_stream 仅接受业务广播事件。
 	if target.Kind() == defaultWriteStreamKind {
 		x.Logger().Warn("recvEnvelope, refusing remote envelope targeting write_stream",
 			"actor", targetStr, "msgName", msgName)
@@ -110,14 +111,11 @@ func (x *System) recvEnvelope(envelope *remote.Envelope) {
 	})
 }
 
-// handleDecodeFailure routes a wire decode error (unregistered message type or corrupt
-// protobuf payload) back to the waiting Ask:
-//   - Local reply endpoints (target.isAsk()) wake the local pending waiter directly.
-//   - Ordinary Tells or envelopes without a valid Ask sender log only and open no stream.
-//   - While running, known cluster members reuse replyFailure so even a first-time Ask
-//     without an existing return stream fails fast instead of waiting for ErrAskTimeout.
-//   - While stopping or for unknown/untrusted sender addresses, fall back to
-//     bestEffortRejectRemoteAsk so we never dial arbitrary addresses or spawn streams on shutdown.
+// handleDecodeFailure 统一处理入站解包失败（类型未注册或反序列化出错）的错误回传分流：
+//   - 若目标是本机回复端点（target.isAsk()），直接唤醒本地 pending 等待者；
+//   - 若为普通 Tell 或无有效 Ask sender，仅记录日志不建连接；
+//   - 若系统正常运行且 sender 属于集群已知成员，复用 replyFailure 按需建立反向写流立即回错（解决首次 Ask 超时）；
+//   - 若系统正在停机或 sender 不在集群成员表中，退回 bestEffortRejectRemoteAsk，避免停机建流或拨号陌生地址。
 func (x *System) handleDecodeFailure(sender *ActorRef, target *ActorRef, errMsg *message.ErrCode) {
 	if target.isAsk() {
 		x.pending.deliverReply(target.askSnId(), errMsg)
@@ -150,8 +148,8 @@ func (x *System) isClusterMemberAddr(addr string) bool {
 	return false
 }
 
-// bestEffortRejectRemoteAsk replies to a remote Ask using an already-open return stream (or
-// local pending table) without spawning new streams or emitting secondary dead letters.
+// bestEffortRejectRemoteAsk 仅利用已存在的返程写流（或本机 pending 表）向远端 Ask 回错，
+// 绝不新建写流、绝不向 routing.streams 写入新项、也不产生二次死信。
 func (x *System) bestEffortRejectRemoteAsk(sender *ActorRef, target *ActorRef, errMsg *message.ErrCode) {
 	if sender == nil || !sender.isDirect() || !sender.isAsk() || target.isAsk() {
 		return

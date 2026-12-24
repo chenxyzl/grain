@@ -8,9 +8,9 @@ import (
 	"github.com/chenxyzl/grain/internal/ringbuffer"
 )
 
-// processorCreator serializes construction of the same ID, across both spawn
-// policies. The bookkeeping mutex is never held while calling user producers.
-// Slots exist only while creators are using or waiting for them.
+// processorCreator 按 Actor ID 串行化并发创建（不同 ID 之间完全并行）。
+// 全局锁 mu 仅用于维护引用计数的创建槽，绝不跨越用户 Producer 工厂函数持有；
+// 最后一个等待者退出时自动删除槽位，无内存泄漏。
 type processorCreator struct {
 	mu     sync.Mutex
 	active map[string]*processorCreationSlot
@@ -47,12 +47,12 @@ func (c *processorCreator) unlock(id string, slot *processorCreationSlot) {
 	c.mu.Unlock()
 }
 
-// spawnNewProcessor reserves the ID before invoking the producer. A duplicate
-// returns ErrNameExists without constructing an unused actor instance.
+// spawnNewProcessor 用于显式 Spawn/SpawnNamed：同 ID 已存在时直接返回 ErrNameExists，避免无意义的工厂构造。
 func spawnNewProcessor(system *System, opts actorOptions) (*processorMailBox, error) {
 	return createProcessor(system, opts, false)
 }
 
+// getOrSpawnProcessor 用于集群 Grain / 远程写流的按需激活：先无锁查注册表快路径，未命中再串行创建并复用。
 func getOrSpawnProcessor(system *System, opts actorOptions) (*processorMailBox, error) {
 	if proc := system.registry.lookup(opts.selfRef.ID()); proc != nil {
 		return proc, nil
@@ -60,7 +60,7 @@ func getOrSpawnProcessor(system *System, opts actorOptions) (*processorMailBox, 
 	return createProcessor(system, opts, true)
 }
 
-// Serialize construction per ID. Failed construction never reaches the registry.
+// createProcessor 在单 ID 互斥槽保护下构造并发布 processor；构造失败或系统正在停机时不会进入注册表。
 func createProcessor(system *System, opts actorOptions, reuse bool) (*processorMailBox, error) {
 	id := opts.selfRef.ID()
 	creator := &system.processorCreation

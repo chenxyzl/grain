@@ -5,11 +5,13 @@ import (
 	"time"
 )
 
+// clusterMemberChanged 在集群成员表发生变化时触发：
+// 遍历本机已激活的集群 Grain，用新一代路由快照重新计算归属节点，不再归属本机的实例发送 Poison 优雅迁出。
 func (x *System) clusterMemberChanged() {
 	gen := x.routing.currentGeneration(x.clusterProvider)
 	x.Logger().Warn("cluster node changed", "clusterProviderVersion", gen.version)
 	addr := x.addr
-	// rangeIt invokes the callback outside registry locks; reuse pre-indexed gen.byKind.
+	// rangeIt 在释放注册表锁之后执行回调；直接复用 gen.byKind 避免逐个扫成员表。
 	x.registry.rangeIt(func(key string, v *processorMailBox) {
 		self := v.self()
 		if self.isDirect() {
@@ -48,8 +50,9 @@ func (x *System) ownsClusterRegistration(ref *ActorRef) bool {
 	return ok
 }
 
-// registerClusterActor acquires the cluster's single-activation lock for ref when it is a
-// cluster grain hosted by this node.
+// registerClusterActor 为本节点托管的集群 Grain 抢占 etcd 唯一激活锁（防止多节点双活）。
+// 竞争失败按指数退避重试，停机时通过 stoppingChan() 立刻中断退避；
+// 若 setTxn 因 RPC 超时返回不确定错误并最终失败，则用租约+地址双条件 removeTxn 清理潜在孤儿锁。
 func (x *System) registerClusterActor(ref *ActorRef) (bool, error) {
 	if !x.ownsClusterRegistration(ref) {
 		return false, nil

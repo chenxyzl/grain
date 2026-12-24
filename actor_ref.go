@@ -6,6 +6,10 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
+// refKind 区分 ActorRef 的三种合法形态：
+//   - refDirect:  指向固定节点上的具体 Actor（格式 direct/<kind>/<name>@<addr>）
+//   - refCluster: 指向集群虚拟 Grain，由 Rendezvous 哈希动态路由（格式 cluster/<kind>/<name>）
+//   - refReply:   指向 Ask 的一次性回复端点，直接投递到 pending 等待表（格式 direct/reply/<snId>@<addr>）
 type refKind uint8
 
 const (
@@ -15,17 +19,16 @@ const (
 	refReply
 )
 
-// ActorRef is a lightweight, concurrency-safe reference to a local actor, remote actor,
-// cluster grain, or Ask reply endpoint. Always passed by pointer (*ActorRef).
+// ActorRef 是指向本地 Actor、远端 Actor、集群 Grain 或 Ask 回复端点的并发安全引用（统一以 *ActorRef 传递，nil 安全）。
 type ActorRef struct {
 	refKind    refKind
-	snId       uint64 // correlation id when refKind == refReply
+	snId       uint64 // refKind == refReply 时的请求关联 ID
 	kind       string
 	name       string
 	directAddr string
 	fullPath   string
 	system     *System
-	ownerRoute actorRouteCache
+	ownerRoute actorRouteCache // 缓存上次解析的归属节点与写流引用（按集群版本自动失效）
 }
 
 func newDirectActorRef(kind string, name string, addr string, system *System) *ActorRef {

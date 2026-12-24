@@ -12,14 +12,17 @@ const (
 	actorStopped
 )
 
-// phase and registration ownership are accessed only with execution permission.
-// stopRequested is an independent atomic latch because senders can request stop.
+// actorLifecycleState 管理单个 Actor 实例的生命周期阶段。
+// lifecycleState 与 clusterRegistrationOwned 仅在持有 executionGate 执行许可时访问；
+// stopRequested 可能由任意发送方触发，因此使用独立原子门闩。
 type actorLifecycleState struct {
 	lifecycleState           actorLifecycle
 	stopRequested            atomic.Bool
 	clusterRegistrationOwned bool
 }
 
+// start 执行一次性的激活初始化：先抢占集群唯一激活锁（仅集群 Grain），再回调业务 Started()。
+// 若任一步返回 error、panic 或 Goexit，通过 defer 直接走 stop() 清理残留消息与集群锁，且跳过 PreStop()。
 func (l *actorLifecycleState) start(call *execution) {
 	if l.lifecycleState != actorInitializing {
 		return
@@ -27,7 +30,6 @@ func (l *actorLifecycleState) start(call *execution) {
 	p := call.scheduler.processor
 	l.lifecycleState = actorStarting
 	started := false
-	// Registration or Started can return error or panic/Goexit; all must clean up resources.
 	defer func() {
 		if !started {
 			l.stop(call)
@@ -47,6 +49,12 @@ func (l *actorLifecycleState) start(call *execution) {
 	started = true
 }
 
+// stop 负责 Actor 的终态回收。利用 defer LIFO 严格保证清理顺序：
+// 1. 立即关闭邮箱/定时器入队并置位 stopRequested；
+// 2. 若此前 Started() 成功，执行 PreStop()；
+// 3. 将竞争窗口中残留的队列消息转为死信并回复等待中的 Ask；
+// 4. 释放本实例持有的集群激活锁；
+// 5. 最后置 drainStopped 并从本地 registry 注销（唤醒停机等待并允许同名新实例激活）。
 func (l *actorLifecycleState) stop(call *execution) {
 	if l.lifecycleState == actorStopped || l.lifecycleState == actorStopping {
 		return
@@ -54,12 +62,11 @@ func (l *actorLifecycleState) stop(call *execution) {
 	p := call.scheduler.processor
 	runPreStop := l.lifecycleState == actorStarted
 	l.lifecycleState = actorStopping
-	// Failed startup can bypass poison. Close admission and latch stopRequested so late
-	// timers or redundant poison() calls observe stopped state. Unregister last: removal
-	// signals completion to shutdown and permits a replacement with the same ID.
+	// 启动失败可能绕过 poison() 直接进入 stop()，因此这里统一关入队并置位 stopRequested。
 	p.closeAdmission()
 	l.stopRequested.Store(true)
 	defer func() {
+		// 最后一步注销：移除 registry 才会通知停机排空完成，并放行同名重建。
 		l.lifecycleState = actorStopped
 		call.scheduler.drainStatus.Store(int32(drainStopped))
 		p.system.registry.remove(p.self().ID(), p)
@@ -71,7 +78,7 @@ func (l *actorLifecycleState) stop(call *execution) {
 			}
 		}
 	}()
-	// Reject queued requests while the activation still owns its registration.
+	// 在仍持有集群锁且尚未注销 registry 前，先把队列中未消费的请求转死信并立即给 Ask 回错。
 	defer func() {
 		for {
 			entry, ok := p.mailbox.Pop()

@@ -13,6 +13,8 @@ func (x *providerEtcd) setTxn(key, val string) (bool, error) {
 	return x.createRegistration(nil, key, val)
 }
 
+// createRegistration 通过 etcd 事务原子抢占键（仅当键不存在时绑定当前租约写入）。
+// 若键已存在（Else 分支读回当前值），当且仅当值与当前租约都匹配本节点时视为已成功拥有（用于重试幂等）。
 func (x *providerEtcd) createRegistration(parent context.Context, key, val string) (bool, error) {
 	ctx, cancel := x.requestContextFrom(parent)
 	defer cancel()
@@ -39,6 +41,8 @@ func (x *providerEtcd) deleteOwned(key string, conditions ...clientv3.Cmp) (bool
 	return x.deleteOwnedContext(nil, key, conditions...)
 }
 
+// deleteOwnedContext 按「当前租约匹配 + 调用方附加条件」做 CAS 删除，
+// 确保旧节点或复用 NodeID 的过期租约绝不会误删新节点写入的数据。
 func (x *providerEtcd) deleteOwnedContext(parent context.Context, key string, conditions ...clientv3.Cmp) (bool, error) {
 	if x.leaseId == 0 {
 		return false, errors.New("grain: missing etcd lease")

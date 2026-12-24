@@ -28,15 +28,16 @@ func (k callKind) String() string {
 	}
 }
 
-// execution is private to one drainer goroutine. After the first Ask it finishes
-// only its current call.
+// execution 是单个 drainer 协程私有的执行状态（从 executionPool 复用）。
+// 普通消息由同一 drainer 连续排空；一旦在 Receive 内首次发起重入 Ask，排空职责会交接给后继
+// drainer，本 execution 恢复后只负责完成当前这一条消息的处理便退出。
 type execution struct {
 	scheduler                 *mailboxScheduler
-	callKind                  callKind
-	drainOwnershipTransferred bool
-	holdingGate               bool
-	callAccounted             bool
-	goroutineID               uint64
+	callKind                  callKind // 当前处于 start / receive / stop 哪个阶段（决定是否允许 Ask）
+	drainOwnershipTransferred bool     // 是否已因首次重入 Ask 将邮箱排空职责交接给后继 drainer
+	holdingGate               bool     // 当前是否持有 executionGate 锁（供 defer 清理判断是否需要 leave）
+	callAccounted             bool     // 当前消息是否已计入 unfinishedCalls（供 defer 清理准确扣减）
+	goroutineID               uint64   // 本 drainer 协程启动时缓存的 Goid
 }
 
 func (call *execution) reset(s *mailboxScheduler, goid uint64) {
@@ -48,8 +49,10 @@ func (call *execution) reset(s *mailboxScheduler, goid uint64) {
 	call.goroutineID = goid
 }
 
+// invoke 在已持有执行许可的前提下执行单条入队消息（Initialize / Poison / 业务 Receive）。
 func (call *execution) invoke(entry mailboxEntry) {
 	p := call.scheduler.processor
+	// 通过非闭包 defer 捕获 panic，既零分配又能在 Receive panic 时立刻向等待中的 Ask 回错。
 	defer call.recoverInvokePanic(entry, p.system)
 	if entry.target == p.self() {
 		switch entry.message.(type) {
@@ -92,16 +95,20 @@ func (call *execution) reportPanic(failure any) {
 	p.system.Logger().Error("actor call panic", "id", p.self(), "callKind", call.callKind.String(), "err", failure, "stack", ghelper.StackTrace())
 }
 
+// suspend 在 Actor 发起重入 Ask 等待回复前调用：
+// 1. 若尚未交班，先启动一个后继 drainer 接管排空职责（允许回环或其它消息继续处理，避免死锁）；
+// 2. 释放 executionGate 执行许可，让后继 drainer 或其他已就绪的 Ask 可以进入 Actor。
 func (call *execution) suspend() {
 	if !call.drainOwnershipTransferred {
 		call.drainOwnershipTransferred = true
-		// The successor inherits the existing drainRunning role; it does not CAS it.
+		// 后继 drainer 直接继承当前已有的 drainRunning 身份，不需要重新 CAS。
 		go call.scheduler.drain()
 	}
 	call.holdingGate = false
 	call.scheduler.executionGate.leave()
 }
 
+// resume 在 Ask 收到回复/超时/取消后调用，重新抢回 executionGate 执行许可再继续执行 handler。
 func (call *execution) resume() {
 	call.scheduler.executionGate.enter(call)
 	call.holdingGate = true

@@ -86,8 +86,8 @@ func (x *providerEtcd) start(startCtx context.Context, fail func(error), cluster
 	if err != nil {
 		return fmt.Errorf("start etcd lease keepalive: %w", err)
 	}
-	// Detach startCtx -> cancelClient now that subsequent RPCs derive their own contexts from
-	// startCtx via requestContextFrom(startCtx); this ensures rollback Revoke runs before cancelClient.
+	// KeepAlive 已建立，后续 loadMembers/register/watchMembers 各自通过 requestContextFrom(startCtx)
+	// 响应启动取消，此处解除 startCtx -> cancelClient 绑定，确保回滚时先 Revoke 租约再取消 client。
 	if !detach() || startCtx.Err() != nil {
 		return startCtx.Err()
 	}
@@ -108,6 +108,9 @@ func (x *providerEtcd) start(startCtx context.Context, fail func(error), cluster
 	return nil
 }
 
+// releaseEtcd 按严格顺序释放 etcd 资源：
+// 1. 停止 KeepAlive 续约；2. 若允许则主动 Revoke 租约（必须在 cancelClient 之前完成）；
+// 3. 取消 client 生命周期并关闭连接；4. 等待所有后台 watch/keepAlive 协程彻底退出。
 func (x *providerEtcd) releaseEtcd(revokeLease bool) {
 	if x.cancelKeepAlive != nil {
 		x.cancelKeepAlive()

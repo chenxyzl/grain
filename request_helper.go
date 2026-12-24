@@ -19,8 +19,11 @@ func Ask[T proto.Message](ctx context.Context, target *ActorRef, req proto.Messa
 	return askImpl[T](ctx, nil, target, req, nil)
 }
 
-// askImpl pairs suspension with restoration before returning or unwinding into
-// user defers. Pending cleanup precedes resume, which can wait for another handler.
+// askImpl 是外部 grain.Ask 与 Actor 内部重入 BaseActor.Ask 的统一实现。
+// 当 call != nil（Actor 重入 Ask）时，严格按如下 defer LIFO 顺序保护单线程语义：
+// 1. 先 suspend() 交班给后继 drainer 并释放 executionGate；
+// 2. 投递请求并阻塞等待回复；
+// 3. 返回或 panic 展开时先 cancelAsk 清理等待表，再 resume() 抢回执行许可，最后才进入用户的 defer/recover。
 func askImpl[T proto.Message](ctx context.Context, asker *ActorRef, target *ActorRef, req proto.Message, call *execution) (T, error) {
 	var zero T
 	if ctx == nil {
@@ -35,8 +38,8 @@ func askImpl[T proto.Message](ctx context.Context, asker *ActorRef, target *Acto
 	if req == nil {
 		return zero, ErrNilMessage
 	}
-	// When an actor asks, register pending state and route from the asking system
-	// so its shutdown always wakes the suspended handler even for foreign ActorRefs.
+	// Actor 发起 Ask 时优先在发起方所属 System 登记 pending 并路由，
+	// 确保即使 target 来自另一个 System，发起方系统停机时也能立刻唤醒挂起的 handler。
 	var sys *System
 	if asker != nil {
 		sys = asker.ownerSystem()
@@ -66,8 +69,7 @@ func askImpl[T proto.Message](ctx context.Context, asker *ActorRef, target *Acto
 	return awaitReply[T](ctx, waiter.ch, sys.config.askTimeout)
 }
 
-// askTimerPool reuses per-Ask timeout timers, avoiding the ~3 allocations time.NewTimer costs
-// per Ask.
+// askTimerPool 复用默认超时定时器（Go 1.23+ 定时器通道同步清空，Stop 后可直接安全 Reset 复用）。
 var askTimerPool = sync.Pool{
 	New: func() any {
 		t := time.NewTimer(time.Hour)
@@ -76,8 +78,7 @@ var askTimerPool = sync.Pool{
 	},
 }
 
-// awaitReply blocks for a reply, ctx cancellation/deadline, or the default timeout when ctx
-// has no deadline, then decodes it into T. Nil error = success.
+// awaitReply 阻塞等待回复、ctx 取消/截止时间，或在 ctx 无 deadline 时使用系统默认 askTimeout。
 func awaitReply[T proto.Message](ctx context.Context, ch chan proto.Message, timeout time.Duration) (T, error) {
 	var null T
 	var timeoutC <-chan time.Time
@@ -92,8 +93,7 @@ func awaitReply[T proto.Message](ctx context.Context, ch chan proto.Message, tim
 	}
 	select {
 	case resp := <-ch:
-		// Match *message.ErrCode BEFORE T so Ask[proto.Message] reports errors rather than
-		// handing back framework ErrCode messages as successful values.
+		// 必须先匹配 *message.ErrCode 再匹配 T，避免 Ask[proto.Message] 把框架错误当成正常消息返回。
 		switch msg := resp.(type) {
 		case *message.ErrCode:
 			if msg == nil {
